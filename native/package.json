@@ -1,0 +1,6 @@
+{
+  "name": "ps2-store-ps5",
+  "version": "0.1.0",
+  "description": "ActionSTORE PS2 (PPSA99421): native PS5 console storefront for PS2 games - one card per game with its regional and disc versions inside, downloads vimm.net / romspedia archives, extracts the disc image into the PS5SX2 emulator games folder (/data/PCSX2/games), plus genre categories, covers, search, library removal, self-update from GitHub",
+  "private": true
+}

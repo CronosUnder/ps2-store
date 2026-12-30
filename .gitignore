@@ -1,0 +1,17 @@
+# Runtime data — catalogue sources, built catalogue, covers, downloads, logs
+data/
+*.log
+
+# Build outputs
+dist/
+native/build/
+native/package/
+native/data/
+native/src/fonts.h
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# unused vendor copy kept locally
+native/service/vendor/sqlite/
