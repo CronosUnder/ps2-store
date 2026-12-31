@@ -7,7 +7,7 @@
 // PS5SX2 emulator's games folder, on the drive the user picks:
 //   internal: /data/PCSX2/games/<name>.iso (or .bin / .img / .chd / .cso / .zso)
 //   external ext0: /mnt/ext0/PCSX2/games/<name>.iso
-   external ext1: /mnt/ext1/PCSX2/games/<name>.iso
+//   external ext1: /mnt/ext1/PCSX2/games/<name>.iso
 // PS5SX2 picks the new disc up from its games folder on the next start.
 #pragma once
 #include <SDL2/SDL.h>

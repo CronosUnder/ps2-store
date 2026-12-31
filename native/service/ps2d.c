@@ -5186,6 +5186,7 @@ static void diag_upload_now(const char* reason_in) {
              "id=%s | ActionSTORE PS2 v%s reason=%s fw=%s | titles=%d installed=%d inGames=%d jobs=%d | emu=%d ext0=%d ext0Drive=%d ext1=%d ext1Drive=%d custom=%d | update=%s %s | full logs are in the attached report",
              install_id, SVC_VERSION, reason, fwstr, c.total, c.installed, c.in_games, active,
              emu_any_present(), emu_root_present(1), emu_root_usable(1), emu_root_present(2), emu_root_usable(2),
+             emu_root_present(3),
              upd_state[0] ? upd_state : "-", upd_version);
 
     mkdir_p(DATA_ROOT);
