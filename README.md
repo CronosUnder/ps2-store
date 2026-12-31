@@ -23,7 +23,7 @@ next start.
 - One card per game, all regional and multi-disc versions inside (US / EU / JP / Asia / Korea / Australia + Disc 1..N)
 - Disc-image titles from third-party hosts (vimm.net PS2 Vault, romspedia): the archive (7z / zip / rar) downloads, extracts safely into the PS5SX2 games folder as an `.iso` / `.bin` / `.img` / `.chd` / `.cso` / `.zso`, and the archive is deleted afterwards (unsafe paths inside an archive are refused)
 - PlayStation Store PS2 Classics (PS3-Pro/PSN-Content database, 298 titles): the official `.pkg` + RAP key downloads from the PlayStation CDN and the console service decrypts the disc image out of it (`.iso` for DVD titles, raw-CD `.bin` for CD titles); the package is deleted afterwards. These join the matching vimm title as an extra "PSN" version (63 titles exist only as PSN Classics)
-- Download destination picker: press X to choose the PS5 internal drive (`/data/PCSX2/games`) or external storage mounted at `/mnt/ext1` (`/mnt/ext1/PCSX2/games`), plus a custom folder
+- Download destination picker: press X to choose the PS5 internal drive (`/data/PCSX2/games`), external storage mounted at `/mnt/ext0` (`/mnt/ext0/PCSX2/games`), external storage mounted at `/mnt/ext1` (`/mnt/ext1/PCSX2/games`), plus a custom folder
 - Download queue with pause / resume
 - In PS5SX2 tab in the top bar where games can be removed from the emulator's games folder with Square
 - Parallel downloads: disc mirrors, direct sources and PSN Classics use an 8-connection ranged downloader (with resume and single-stream fallback)

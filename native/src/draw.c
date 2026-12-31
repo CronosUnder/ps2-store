@@ -859,15 +859,15 @@ void draw_detail(void) {
         ui_text(F_TINY, bx + 46, by + 24, "READY TO DOWNLOAD", C_ACCENT2);
         ui_text(F_TITLE, bx + 46, by + 44, sz[0] ? sz : "Disc archive", C_TEXT);
         ui_text(F_SM, bx + 46, by + 96,
-                "Press X - choose internal, external /mnt/ext1 or the custom folder. The archive", C_TEXT2);
+                "Press X - choose internal, external /mnt/ext0, external /mnt/ext1 or the custom folder.", C_TEXT2);
         ui_text(F_SM, bx + 46, by + 124,
-                "downloads, extracts the disc image into that PS5SX2 games folder, then is deleted.", C_TEXT2);
+                "The archive downloads, extracts the disc image into that PS5SX2 games folder, then is deleted.", C_TEXT2);
         {
             char line[240];
             if (app.custom_root[0])
-                snprintf(line, sizeof line, "Destinations: internal, /mnt/ext1 or custom  ·  games/%s.iso", d->fn);
-            else if (app.ext_drive_ok)
-                snprintf(line, sizeof line, "Destination: internal storage or /mnt/ext1  ·  games/%s.iso", d->fn);
+                snprintf(line, sizeof line, "Destinations: internal, /mnt/ext0, /mnt/ext1 or custom  ·  games/%s.iso", d->fn);
+            else if (app.ext_drive0_ok || app.ext_drive1_ok)
+                snprintf(line, sizeof line, "Destinations: internal storage, /mnt/ext0 or /mnt/ext1  ·  games/%s.iso", d->fn);
             else
                 snprintf(line, sizeof line, "Target: /data/PCSX2/games/%s.iso", d->fn);
             ui_text_clip(F_SMALL, bx + 46, by + 168, bw - 80, line, C_TEXT3);
@@ -1117,8 +1117,9 @@ void draw_downloads(void) {
 /* ------------------------------------------------------------------ drive picker (download destination) */
 
 /* Cross on the detail screen opens this: choose which drive's PS5SX2 games
-   folder receives the download - the internal data partition (original path)
-   or an external/expansion drive mounted at /mnt/ext1. */
+   folder receives the download - the internal data partition (original path),
+   an external drive mounted at /mnt/ext0, an external drive mounted at
+   /mnt/ext1, or the custom folder. */
 void draw_drive_picker(void) {
     ui_rect(0, 0, 1920, 1080, 0xD8050506u);
     const int pw = 1260, ph = 640;
@@ -1140,21 +1141,25 @@ void draw_drive_picker(void) {
     }
 
     const int gap = 20;
-    const int cw = (iw - 2 * gap) / 3, ch = 300, cy = py + 186;
-    for (int i = 0; i < 3; i++) {
+    const int cw = (iw - 2 * gap) / 4, ch = 300, cy = py + 186;
+    for (int i = 0; i < 4; i++) {
         int sel = (app.drive_sel == i);
-        int avail = (i == 0) || (i == 1 ? app.ext_drive_ok : (app.custom_root[0] && app.custom_ok));
+        int avail;
+        if (i == 0) avail = 1;
+        else if (i == 1) avail = app.ext_drive0_ok;
+        else if (i == 2) avail = app.ext_drive1_ok;
+        else avail = (app.custom_root[0] && app.custom_ok);
         int cx = ix + i * (cw + gap);
         ui_round_rect(cx, cy, cw, ch, 20, sel ? 0xFF26262Du : C_PANEL);
         ui_round_rect_outline(cx, cy, cw, ch, 20, sel ? 3 : 1,
                               sel ? C_ACCENT : (avail ? C_LINE : 0x18FFFFFFu));
         ui_round_rect(cx + 24, cy + 24, 5, ch - 48, 2, sel ? C_ACCENT : (avail ? C_LINE : 0x18FFFFFFu));
         const int tx = cx + 48, tw2 = cw - 72;
-        const char* kicker = i == 0 ? "INTERNAL STORAGE" : i == 1 ? "EXTERNAL / EXPANSION SSD" : "CUSTOM FOLDER";
-        const char* title = i == 0 ? "PS5 internal drive" : i == 1 ? "External drive" : "Custom folder";
+        const char* kicker = i == 0 ? "INTERNAL STORAGE" : i == 1 ? "EXTERNAL SSD / USB (ext0)" : i == 2 ? "EXTERNAL SSD / USB (ext1)" : "CUSTOM FOLDER";
+        const char* title = i == 0 ? "PS5 internal drive" : i == 1 ? "External drive (/mnt/ext0)" : i == 2 ? "External drive (/mnt/ext1)" : "Custom folder";
         ui_text(F_TINY, tx, cy + 28, kicker, avail ? C_ACCENT2 : C_MUTED);
         ui_text(F_TITLE, tx, cy + 52, title, avail ? C_TEXT : C_TEXT3);
-        if (i == 2) {
+        if (i == 3) {
             if (app.custom_root[0]) {
                 ui_text(F_SMALL, tx, cy + 108, "PS5SX2 folder", C_TEXT3);
                 ui_text_clip(F_SMALL, tx, cy + 130, tw2, app.custom_root, C_TEXT2);
@@ -1166,7 +1171,8 @@ void draw_drive_picker(void) {
             ui_text(F_SMALL, tx, cy + 108, "PS5SX2 games folder", C_TEXT3);
             ui_text_clip(F_SMALL, tx, cy + 130, tw2,
                          i == 0 ? "/data/PCSX2/games"
-                                : "/mnt/ext1/PCSX2/games",
+                         : i == 1 ? "/mnt/ext0/PCSX2/games"
+                         : "/mnt/ext1/PCSX2/games",
                          avail ? C_TEXT2 : C_MUTED);
         }
         {
@@ -1176,8 +1182,12 @@ void draw_drive_picker(void) {
                 if (app.emu_int) { st = "PS5SX2 detected here"; sc = C_GREEN; }
                 else { st = "Original location - created on download"; sc = C_TEXT3; }
             } else if (i == 1) {
-                if (!app.ext_drive_ok) { st = "Not detected - connect / mount /mnt/ext1"; sc = C_AMBER; }
-                else if (app.emu_ext) { st = "PS5SX2 detected here"; sc = C_GREEN; }
+                if (!app.ext_drive0_ok) { st = "Not detected - connect / mount /mnt/ext0"; sc = C_AMBER; }
+                else if (app.emu_ext0) { st = "PS5SX2 detected here"; sc = C_GREEN; }
+                else { st = "Drive mounted - PS5SX2 not found here"; sc = C_TEXT3; }
+            } else if (i == 2) {
+                if (!app.ext_drive1_ok) { st = "Not detected - connect / mount /mnt/ext1"; sc = C_AMBER; }
+                else if (app.emu_ext1) { st = "PS5SX2 detected here"; sc = C_GREEN; }
                 else { st = "Drive mounted - PS5SX2 not found here"; sc = C_TEXT3; }
             } else if (!app.custom_root[0]) {
                 st = "Press Square to type the folder path";

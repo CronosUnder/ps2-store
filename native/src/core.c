@@ -317,8 +317,10 @@ static int thread_main(void* arg) {
                 j->s_jobs_active = jint(jget(v, "jobsActive"), 0);
                 j->s_emu = jbool(jget(v, "emu"), 0);
                 j->s_emu_int = jbool(jget(v, "emuInt"), j->s_emu);
-                j->s_emu_ext = jbool(jget(v, "emuExt"), 0);
-                j->s_ext_drive = jbool(jget(v, "extDrive"), 0);
+                j->s_emu_ext0 = jbool(jget(v, "emuExt0"), 0);
+                j->s_ext_drive0 = jbool(jget(v, "extDrive0"), 0);
+                j->s_emu_ext1 = jbool(jget(v, "emuExt1"), 0);
+                j->s_ext_drive1 = jbool(jget(v, "extDrive1"), 0);
                 j->s_emu_custom = jbool(jget(v, "emuCustom"), 0);
                 j->s_custom_ok = jbool(jget(v, "customDrive"), 0);
                 snprintf(j->s_custom_root, sizeof j->s_custom_root, "%s", jstr(jget(v, "customRoot"), ""));
@@ -904,21 +906,26 @@ void request_set_custom_root(const char* path) {
 }
 
 /* Start (or pause/resume) the download job for the selected game on the
-   chosen emulator root: 0 = internal, 1 = /mnt/ext1, 2 = custom folder. */
+   chosen emulator root: 0 = internal, 1 = /mnt/ext0, 2 = /mnt/ext1, 3 = custom folder. */
 void start_download_on_drive(int drive) {
-    if (drive < 0 || drive > 2) drive = 0;
+    if (drive < 0 || drive > 3) drive = 0;
     if (g_job) {
         app.start_dl_queued = 1;
         app.drive_sel = drive;
         return;
     }
     if (!app.online || !app.d.valid) return;
-    if (drive == 1 && !app.ext_drive_ok) {
+    if (drive == 1 && !app.ext_drive0_ok) {
+        snprintf(app.notice, sizeof app.notice, "External drive not detected at /mnt/ext0");
+        app.notice_ms = SDL_GetTicks();
+        return;
+    }
+    if (drive == 2 && !app.ext_drive1_ok) {
         snprintf(app.notice, sizeof app.notice, "External drive not detected at /mnt/ext1");
         app.notice_ms = SDL_GetTicks();
         return;
     }
-    if (drive == 2) {
+    if (drive == 3) {
         if (!app.custom_root[0]) {
             snprintf(app.notice, sizeof app.notice, "No custom folder set - press Square to type one");
             app.notice_ms = SDL_GetTicks();
@@ -946,8 +953,12 @@ void start_download_on_drive(int drive) {
     j->b = drive;
     app.drive_last = drive;
     app.drive_sel = drive;
-    logmsg("download: requesting uid %d onto %s (%s)", app.d.uid,
-           drive == 2 ? app.custom_root : drive ? "/mnt/ext1" : "internal", app.d.title);
+    const char* dst;
+    if (drive == 3) dst = app.custom_root;
+    else if (drive == 2) dst = "/mnt/ext1";
+    else if (drive == 1) dst = "/mnt/ext0";
+    else dst = "internal";
+    logmsg("download: requesting uid %d onto %s (%s)", app.d.uid, dst, app.d.title);
     if (start_job(j)) app.job_uid = app.d.uid;
 }
 
@@ -1296,8 +1307,10 @@ void consume_job(job_t* j) {
                 app.jobs_active = j->s_jobs_active;
                 app.emu_present = j->s_emu;
                 app.emu_int = j->s_emu_int;
-                app.emu_ext = j->s_emu_ext;
-                app.ext_drive_ok = j->s_ext_drive;
+                app.emu_ext0 = j->s_emu_ext0;
+                app.ext_drive0_ok = j->s_ext_drive0;
+                app.emu_ext1 = j->s_emu_ext1;
+                app.ext_drive1_ok = j->s_ext_drive1;
                 app.emu_custom = j->s_emu_custom;
                 app.custom_ok = j->s_custom_ok;
                 snprintf(app.custom_root, sizeof app.custom_root, "%s", j->s_custom_root);

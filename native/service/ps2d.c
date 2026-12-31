@@ -9,7 +9,7 @@
 //   GET  /api/catalog?cat&sort&q&offset&limit
 //   GET  /api/game/<id>              one game (serial, size, source url, state, variants)
 //   GET  /api/cover/<id>             cover JPG (cached under /data/ps2store/covers)
-//   POST /api/download {id, drive}   start a download job (drive: "internal", "ext1" or "custom")
+//   POST /api/download {id, drive}   start a download job (drive: "internal", "ext0", "ext1" or "custom")
 //   POST /api/custom-root {path}     set/clear the custom PS5SX2 folder
 //   GET  /api/jobs  /api/job/<id>    job list / one job (state, got/total, message, error)
 //   ANY  /api/pause/<id>  /api/resume/<id>  /api/cancel/<id>
@@ -18,13 +18,15 @@
 //   ANY  /api/shutdown
 //
 // PS5SX2 (PPSA99203) reads its games from /data/PCSX2/games (root 0); an
-// external drive mounted at /mnt/ext1 is read as /mnt/ext1/PCSX2/games (root 1,
+// external drive mounted at /mnt/ext0 is read as /mnt/ext0/PCSX2/games (root 1),
+// an external drive mounted at /mnt/ext1 is read as /mnt/ext1/PCSX2/games (root 2,
 // PS5SX2 scans PCSX2/games on USB and extended-storage drives), and a custom
-// folder can be typed in the app (root 2). Every detection check (games,
+// folder can be typed in the app (root 3). Every detection check (games,
 // removal) looks at all roots; a download job writes to the root the user picked:
 //   0: /data/PCSX2
-//   1: /mnt/ext1/PCSX2
-//   2: <custom folder, e.g. /mnt/usb0/PCSX2>
+//   1: /mnt/ext0/PCSX2
+//   2: /mnt/ext1/PCSX2
+//   3: <custom folder, e.g. /mnt/usb0/PCSX2>
 //
 // Every catalogue variant is a disc image source ("k":"disc"): the job
 //   1. resolves the source page to a real download URL (rx "vimm": vimm.net
@@ -79,15 +81,23 @@
 
 /* PS5SX2 (PPSA99203) data roots on the console.
    Root 0: internal data partition (the original path).
-   Root 1: external / expansion storage mounted at /mnt/ext1 (a PS5SX2 copy
+   Root 1: external / expansion storage mounted at /mnt/ext0 (a PS5SX2 copy
+   installed there keeps its rpcs3 tree under /mnt/ext0/data/homebrew/...).
+   Root 2: external / expansion storage mounted at /mnt/ext1 (a PS5SX2 copy
    installed there keeps its rpcs3 tree under /mnt/ext1/data/homebrew/...).
-   Root 2: a custom folder - typed in the app or auto-detected under /mnt -
+   Root 3: a custom folder - typed in the app or auto-detected under /mnt -
    for installs whose PS5SX2 games folder lives somewhere else. */
 #ifndef EMU_ROOT
 #define EMU_ROOT "/data/PCSX2"
 #endif
+#ifndef EMU_ROOT_EXT0
+#define EMU_ROOT_EXT0 "/mnt/ext0/PCSX2"
+#endif
 #ifndef EMU_ROOT_EXT
 #define EMU_ROOT_EXT "/mnt/ext1/PCSX2"
+#endif
+#ifndef EXT0_MOUNT
+#define EXT0_MOUNT "/mnt/ext0"
 #endif
 #ifndef EXT1_MOUNT
 #define EXT1_MOUNT "/mnt/ext1"
@@ -95,7 +105,7 @@
 #ifndef CUSTOM_ROOT_FILE
 #define CUSTOM_ROOT_FILE DATA_ROOT "/custom-root.txt"
 #endif
-#define EMU_ROOT_COUNT 3
+#define EMU_ROOT_COUNT 4
 /* internal-root path macros kept for the status/debug output */
 #ifndef EMU_GAMES
 #define EMU_GAMES EMU_ROOT "/games"
@@ -199,17 +209,21 @@ static void custom_root_load(void) {
     if (cur[0]) slog("custom root: %s (present=%d)", cur, access(cur, F_OK) == 0 ? 1 : 0);
 }
 static void emu_root_path(int root, char* out, size_t cap) {
-    if (root == 1) snprintf(out, cap, "%s", EMU_ROOT_EXT);
-    else if (root == 2) custom_root_get(out, cap);
+    if (root == 1) snprintf(out, cap, "%s", EMU_ROOT_EXT0);
+    else if (root == 2) snprintf(out, cap, "%s", EMU_ROOT_EXT);
+    else if (root == 3) custom_root_get(out, cap);
     else snprintf(out, cap, "%s", EMU_ROOT);
 }
-static const char* emu_root_id(int root) { return root == 1 ? "ext1" : root == 2 ? "custom" : "internal"; }
-/* "ext1" / "external" -> 1, "internal" -> 0, "custom" -> 2, unknown -> -1 */
+static const char* emu_root_id(int root) {
+    return root == 1 ? "ext0" : root == 2 ? "ext1" : root == 3 ? "custom" : "internal";
+}
+/* "ext0" -> 1, "ext1" / "external" / "ext" -> 2, "internal" -> 0, "custom" -> 3, unknown -> -1 */
 static int emu_root_parse(const char* s) {
     if (!s || !*s) return -1;
-    if (!strcasecmp(s, "ext1") || !strcasecmp(s, "external") || !strcasecmp(s, "ext")) return 1;
+    if (!strcasecmp(s, "ext0")) return 1;
+    if (!strcasecmp(s, "ext1") || !strcasecmp(s, "external") || !strcasecmp(s, "ext")) return 2;
     if (!strcasecmp(s, "internal") || !strcasecmp(s, "int") || !strcasecmp(s, "data")) return 0;
-    if (!strcasecmp(s, "custom")) return 2;
+    if (!strcasecmp(s, "custom")) return 3;
     return -1;
 }
 static int emu_root_present(int root) {
@@ -218,14 +232,16 @@ static int emu_root_present(int root) {
     return p[0] && access(p, F_OK) == 0;
 }
 /* Can a job target this root? Internal is always creatable; external only when
-   the /mnt/ext1 mount (or the emulator root on it) is there; custom when its
-   mount point is there (the nested folders are created on download). */
+   the /mnt/ext0 or /mnt/ext1 mount (or the emulator root on it) is there;
+   custom when its mount point is there (the nested folders are created on
+   download). */
 static int emu_root_usable(int root) {
     if (root == 0) return 1;
-    if (root == 1) return access(EXT1_MOUNT, F_OK) == 0 || access(EMU_ROOT_EXT, F_OK) == 0;
-    if (root != 2) return 0;
+    if (root == 1) return access(EXT0_MOUNT, F_OK) == 0 || access(EMU_ROOT_EXT0, F_OK) == 0;
+    if (root == 2) return access(EXT1_MOUNT, F_OK) == 0 || access(EMU_ROOT_EXT, F_OK) == 0;
+    if (root != 3) return 0;
     char p[512];
-    emu_root_path(2, p, sizeof p);
+    emu_root_path(3, p, sizeof p);
     if (!p[0]) return 0;
     if (access(p, F_OK) == 0) return 1;
     char mnt[96];
@@ -1026,7 +1042,7 @@ static void dlc_pkg_name(const game_t* g, const dlc_t* d, char* out, size_t cap)
 
 /* A DLC package is 'in a games folder' when its file is there with the
    catalogue size (or, if the size is unknown, any non-empty file). Checked per
-   root and across both roots (internal + /mnt/ext1). */
+   root and across all roots (internal + /mnt/ext0 + /mnt/ext1). */
 static int dlc_pkg_present_in_root(const game_t* g, const dlc_t* d, int root) {
     char name[160], p[900], base[512];
     emu_root_path(root, base, sizeof base);
@@ -1243,7 +1259,7 @@ typedef struct {
     int rk;
     char rh[40];
     long long size;
-    int root;         /* emulator root this job writes to: 0 internal, 1 /mnt/ext1 */
+    int root;         /* emulator root this job writes to: 0 internal, 1 /mnt/ext0, 2 /mnt/ext1 */
     int skip_main;    /* the game is already installed: fetch only its missing DLCs */
     int kind;         /* 0 = PSN package, 1 = disc/archive (download -> extract -> games folder) */
     char rx[16];      /* disc resolver: "vimm", "direct", "psn" */
@@ -3479,11 +3495,13 @@ static int count_dlc_missing(const game_t* g) {
 static int create_download_job(int uid, int root, char* err, size_t errcap) {
     if (root < 0 || root >= EMU_ROOT_COUNT) root = emu_default_root();
     if (!emu_root_usable(root)) {
-        if (root == 2) {
+        if (root == 3) {
             char cp[512];
-            emu_root_path(2, cp, sizeof cp);
+            emu_root_path(3, cp, sizeof cp);
             if (!cp[0]) snprintf(err, errcap, "custom PS5SX2 folder is not set");
             else snprintf(err, errcap, "custom PS5SX2 folder not reachable: %.160s", cp);
+        } else if (root == 1) {
+            snprintf(err, errcap, "external drive not detected at %s", EXT0_MOUNT);
         } else {
             snprintf(err, errcap, "external drive not detected at %s", EXT1_MOUNT);
         }
@@ -5165,9 +5183,9 @@ static void diag_upload_now(const char* reason_in) {
     fw_version_str(fw, fwstr, sizeof fwstr);
     char msg[1500];
     snprintf(msg, sizeof msg,
-             "id=%s | ActionSTORE PS2 v%s reason=%s fw=%s | titles=%d installed=%d inGames=%d jobs=%d | emu=%d ext=%d extDrive=%d custom=%d | update=%s %s | full logs are in the attached report",
+             "id=%s | ActionSTORE PS2 v%s reason=%s fw=%s | titles=%d installed=%d inGames=%d jobs=%d | emu=%d ext0=%d ext0Drive=%d ext1=%d ext1Drive=%d custom=%d | update=%s %s | full logs are in the attached report",
              install_id, SVC_VERSION, reason, fwstr, c.total, c.installed, c.in_games, active,
-             emu_any_present(), emu_root_present(1), emu_root_usable(1), emu_root_present(2),
+             emu_any_present(), emu_root_present(1), emu_root_usable(1), emu_root_present(2), emu_root_usable(2),
              upd_state[0] ? upd_state : "-", upd_version);
 
     mkdir_p(DATA_ROOT);
@@ -5189,10 +5207,11 @@ static void diag_upload_now(const char* reason_in) {
             c.installed, c.in_games, active, emu_any_present(), c.freeb, c.totalb);
     {
         char croot[512];
-        emu_root_path(2, croot, sizeof croot);
-        fprintf(out, "roots: int=%s present=%d | ext=%s present=%d usable=%d | custom=%s present=%d usable=%d\n",
-                EMU_ROOT, emu_root_present(0), EMU_ROOT_EXT, emu_root_present(1), emu_root_usable(1),
-                croot[0] ? croot : "(not set)", emu_root_present(2), emu_root_usable(2));
+        emu_root_path(3, croot, sizeof croot);
+        fprintf(out, "roots: int=%s present=%d | ext0=%s present=%d usable=%d | ext1=%s present=%d usable=%d | custom=%s present=%d usable=%d\n",
+                EMU_ROOT, emu_root_present(0), EMU_ROOT_EXT0, emu_root_present(1), emu_root_usable(1),
+                EMU_ROOT_EXT, emu_root_present(2), emu_root_usable(2),
+                croot[0] ? croot : "(not set)", emu_root_present(3), emu_root_usable(3));
     }
     fprintf(out, "update: %s %s\n", upd_state[0] ? upd_state : "-", upd_version);
     diag_append_tail(out, "App log", "/data/ps2store/app.log", 40000);
@@ -5269,20 +5288,23 @@ static void api_status(int fd) {
     cJSON_AddNumberToObject(o, "free", (double)c.freeb);
     cJSON_AddNumberToObject(o, "total", (double)c.totalb);
     cJSON_AddStringToObject(o, "gamesDir", EMU_GAMES);
-    cJSON_AddStringToObject(o, "gamesDirExt", EMU_ROOT_EXT "/games");
+    cJSON_AddStringToObject(o, "gamesDirExt0", EMU_ROOT_EXT0 "/games");
+    cJSON_AddStringToObject(o, "gamesDirExt1", EMU_ROOT_EXT "/games");
     cJSON_AddBoolToObject(o, "emu", emu_any_present());
     cJSON_AddBoolToObject(o, "emuInt", emu_root_present(0));
-    cJSON_AddBoolToObject(o, "emuExt", emu_root_present(1));
-    cJSON_AddBoolToObject(o, "extDrive", emu_root_usable(1));
+    cJSON_AddBoolToObject(o, "emuExt0", emu_root_present(1));
+    cJSON_AddBoolToObject(o, "emuExt1", emu_root_present(2));
+    cJSON_AddBoolToObject(o, "extDrive0", emu_root_usable(1));
+    cJSON_AddBoolToObject(o, "extDrive1", emu_root_usable(2));
     {
         char croot[512], cgames[600];
-        emu_root_path(2, croot, sizeof croot);
+        emu_root_path(3, croot, sizeof croot);
         if (croot[0]) snprintf(cgames, sizeof cgames, "%s/games", croot);
         else cgames[0] = 0;
         cJSON_AddStringToObject(o, "customRoot", croot);
         cJSON_AddStringToObject(o, "gamesDirCustom", cgames);
-        cJSON_AddBoolToObject(o, "emuCustom", emu_root_present(2));
-        cJSON_AddBoolToObject(o, "customDrive", emu_root_usable(2));
+        cJSON_AddBoolToObject(o, "emuCustom", emu_root_present(3));
+        cJSON_AddBoolToObject(o, "customDrive", emu_root_usable(3));
     }
     {
         pthread_mutex_lock(&g_upd_lock);
@@ -5713,8 +5735,8 @@ static int remove_one_file(const char* path, long long* bytes) {
     return 1;
 }
 
-/* Completely remove a catalogue title from the PS5SX2 emulator on BOTH roots
-   (internal + /mnt/ext1): the installed game data (dev_hdd0/game/<TID>), the
+/* Completely remove a catalogue title from the PS5SX2 emulator on all roots
+   (internal + /mnt/ext0 + /mnt/ext1): the installed game data (dev_hdd0/game/<TID>), the
    game package, every DLC package, and the RAP licences in the games folder and
    exdata. */
 static void api_remove(int fd, int id) {
@@ -5998,17 +6020,17 @@ static void handle_api(int fd, const char* method, const char* path, const char*
                 } else unlink(tmpf);
             }
             if (!saved) slog("custom root: could not write %s", CUSTOM_ROOT_FILE);
-            else slog("custom root: set to %s (present=%d usable=%d)", norm, emu_root_present(2), emu_root_usable(2));
+            else slog("custom root: set to %s (present=%d usable=%d)", norm, emu_root_present(3), emu_root_usable(3));
         }
         cJSON_Delete(root);
         if (bad) { respond_err(fd, 400, "path must be an absolute folder path (no ..)"); return; }
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", 1);
         char cur[512];
-        emu_root_path(2, cur, sizeof cur);
+        emu_root_path(3, cur, sizeof cur);
         cJSON_AddStringToObject(o, "path", cur);
-        cJSON_AddBoolToObject(o, "present", emu_root_present(2));
-        cJSON_AddBoolToObject(o, "usable", emu_root_usable(2));
+        cJSON_AddBoolToObject(o, "present", emu_root_present(3));
+        cJSON_AddBoolToObject(o, "usable", emu_root_usable(3));
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -6103,26 +6125,31 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddStringToObject(o, "games", EMU_GAMES);
         cJSON_AddStringToObject(o, "exdata", EMU_EXDATA);
         cJSON_AddStringToObject(o, "gamedir", EMU_GAMEDIR);
-        cJSON_AddStringToObject(o, "gamesExt", EMU_ROOT_EXT "/games");
-        cJSON_AddStringToObject(o, "exdataExt", EMU_ROOT_EXT "/dev_hdd0/home/00000001/exdata");
-        cJSON_AddStringToObject(o, "gamedirExt", EMU_ROOT_EXT "/dev_hdd0/game");
+        cJSON_AddStringToObject(o, "gamesExt0", EMU_ROOT_EXT0 "/games");
+        cJSON_AddStringToObject(o, "exdataExt0", EMU_ROOT_EXT0 "/dev_hdd0/home/00000001/exdata");
+        cJSON_AddStringToObject(o, "gamedirExt0", EMU_ROOT_EXT0 "/dev_hdd0/game");
+        cJSON_AddStringToObject(o, "gamesExt1", EMU_ROOT_EXT "/games");
+        cJSON_AddStringToObject(o, "exdataExt1", EMU_ROOT_EXT "/dev_hdd0/home/00000001/exdata");
+        cJSON_AddStringToObject(o, "gamedirExt1", EMU_ROOT_EXT "/dev_hdd0/game");
         {
             char croot[512], cg[600], ce[640];
-            emu_root_path(2, croot, sizeof croot);
+            emu_root_path(3, croot, sizeof croot);
             snprintf(cg, sizeof cg, "%s/games", croot);
             snprintf(ce, sizeof ce, "%s/dev_hdd0/home/00000001/exdata", croot);
             cJSON_AddStringToObject(o, "gamesCustom", croot[0] ? cg : "");
             cJSON_AddStringToObject(o, "exdataCustom", croot[0] ? ce : "");
-            cJSON_AddBoolToObject(o, "emuCustomPresent", emu_root_present(2));
-            cJSON_AddBoolToObject(o, "customDrive", emu_root_usable(2));
+            cJSON_AddBoolToObject(o, "emuCustomPresent", emu_root_present(3));
+            cJSON_AddBoolToObject(o, "customDrive", emu_root_usable(3));
         }
         cJSON_AddStringToObject(o, "catalog", CATALOG_FILE);
         cJSON_AddNumberToObject(o, "gamesLoaded", g_ngames);
         cJSON_AddNumberToObject(o, "titlesLoaded", g_ngroups);
         cJSON_AddNumberToObject(o, "emuPresent", emu_any_present());
         cJSON_AddNumberToObject(o, "emuIntPresent", emu_root_present(0));
-        cJSON_AddNumberToObject(o, "emuExtPresent", emu_root_present(1));
-        cJSON_AddNumberToObject(o, "extDrive", emu_root_usable(1));
+        cJSON_AddNumberToObject(o, "emuExt0Present", emu_root_present(1));
+        cJSON_AddNumberToObject(o, "emuExt1Present", emu_root_present(2));
+        cJSON_AddNumberToObject(o, "ext0Drive", emu_root_usable(1));
+        cJSON_AddNumberToObject(o, "ext1Drive", emu_root_usable(2));
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -6221,10 +6248,11 @@ int main(void) {
     }
     {
         char croot[512];
-        emu_root_path(2, croot, sizeof croot);
-        slog("listening on :%d (internal %s present=%d | ext %s present=%d usable=%d | custom %s present=%d usable=%d)",
-             SVC_PORT, EMU_ROOT, emu_root_present(0), EMU_ROOT_EXT, emu_root_present(1), emu_root_usable(1),
-             croot[0] ? croot : "(not set)", emu_root_present(2), emu_root_usable(2));
+        emu_root_path(3, croot, sizeof croot);
+        slog("listening on :%d (internal %s present=%d | ext0 %s present=%d usable=%d | ext1 %s present=%d usable=%d | custom %s present=%d usable=%d)",
+             SVC_PORT, EMU_ROOT, emu_root_present(0), EMU_ROOT_EXT0, emu_root_present(1), emu_root_usable(1),
+             EMU_ROOT_EXT, emu_root_present(2), emu_root_usable(2),
+             croot[0] ? croot : "(not set)", emu_root_present(3), emu_root_usable(3));
     }
 
     for (;;) {

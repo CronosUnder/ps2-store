@@ -733,28 +733,34 @@ void handle_detail_input(void) {
 }
 
 /* Download destination picker (detail screen): Left/Right picks internal data
-   partition (0), external /mnt/ext1 (1) or the custom folder (2). Cross
-   confirms, Square edits the custom folder path, Circle goes back. */
+   partition (0), external /mnt/ext0 (1), external /mnt/ext1 (2) or the custom
+   folder (3). Cross confirms, Square edits the custom folder path, Circle goes back. */
 void handle_drive_picker_input(void) {
     if (g_hits[PB_B] || g_hits[PB_START]) {
         app.drive_pick = 0;
         return;
     }
-    if (g_hits[PB_LEFT] || g_hits[PB_UP]) app.drive_sel = (app.drive_sel + 2) % 3;
-    if (g_hits[PB_RIGHT] || g_hits[PB_DOWN]) app.drive_sel = (app.drive_sel + 1) % 3;
-    if (app.drive_sel < 0 || app.drive_sel > 2) app.drive_sel = 0;
+    if (g_hits[PB_LEFT] || g_hits[PB_UP]) app.drive_sel = (app.drive_sel + 3) % 4;
+    if (g_hits[PB_RIGHT] || g_hits[PB_DOWN]) app.drive_sel = (app.drive_sel + 1) % 4;
+    if (app.drive_sel < 0 || app.drive_sel > 3) app.drive_sel = 0;
     if (g_hits[PB_X]) { /* Square: type / change the custom folder */
-        path_open_dialog();
+        if (app.drive_sel == 3) path_open_dialog();
         return;
     }
     if (g_hits[PB_A]) {
-        if (app.drive_sel == 1 && !app.ext_drive_ok) {
+        if (app.drive_sel == 1 && !app.ext_drive0_ok) {
+            snprintf(app.notice, sizeof app.notice, "External drive not detected at /mnt/ext0");
+            app.notice_ms = SDL_GetTicks();
+            logmsg("drive picker: /mnt/ext0 not detected, staying open");
+            return;
+        }
+        if (app.drive_sel == 2 && !app.ext_drive1_ok) {
             snprintf(app.notice, sizeof app.notice, "External drive not detected at /mnt/ext1");
             app.notice_ms = SDL_GetTicks();
             logmsg("drive picker: /mnt/ext1 not detected, staying open");
             return;
         }
-        if (app.drive_sel == 2) {
+        if (app.drive_sel == 3) {
             if (!app.custom_root[0]) {
                 logmsg("drive picker: no custom folder set - opening path editor");
                 path_open_dialog();
@@ -768,9 +774,12 @@ void handle_drive_picker_input(void) {
             }
         }
         app.drive_pick = 0;
-        logmsg("drive picker: %s confirmed for %s",
-               app.drive_sel == 2 ? app.custom_root : app.drive_sel ? "external /mnt/ext1" : "internal",
-               app.d.title);
+        const char* dst;
+        if (app.drive_sel == 3) dst = app.custom_root;
+        else if (app.drive_sel == 2) dst = "external /mnt/ext1";
+        else if (app.drive_sel == 1) dst = "external /mnt/ext0";
+        else dst = "internal";
+        logmsg("drive picker: %s confirmed for %s", dst, app.d.title);
         start_download_on_drive(app.drive_sel);
     }
 }

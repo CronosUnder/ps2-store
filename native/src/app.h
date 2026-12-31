@@ -6,7 +6,8 @@
 // game's archive, extracts the disc image and drops it straight into the
 // PS5SX2 emulator's games folder, on the drive the user picks:
 //   internal: /data/PCSX2/games/<name>.iso (or .bin / .img / .chd / .cso / .zso)
-//   external: /mnt/ext1/PCSX2/games/<name>.iso
+//   external ext0: /mnt/ext0/PCSX2/games/<name>.iso
+   external ext1: /mnt/ext1/PCSX2/games/<name>.iso
 // PS5SX2 picks the new disc up from its games folder on the next start.
 #pragma once
 #include <SDL2/SDL.h>
@@ -196,7 +197,7 @@ typedef struct job {
 
     /* status */
     int s_catalog, s_installed, s_ingames, s_jobs_active, s_emu;
-    int s_emu_int, s_emu_ext, s_ext_drive;
+    int s_emu_int, s_emu_ext0, s_ext_drive0, s_emu_ext1, s_ext_drive1;
     int s_emu_custom, s_custom_ok;
     char s_custom_root[256];
     char s_version[24];
@@ -253,8 +254,9 @@ typedef struct {
 
     /* status */
     int catalog_count, installed_count, ingames_count, jobs_active, emu_present;
-    int emu_int, emu_ext;   /* PS5SX2 found in the internal / external root */
-    int ext_drive_ok;       /* service sees /mnt/ext1 (external drive mounted) */
+    int emu_int, emu_ext0, emu_ext1;   /* PS5SX2 found in internal / ext0 / ext1 roots */
+    int ext_drive0_ok;     /* service sees /mnt/ext0 (first external drive mounted) */
+    int ext_drive1_ok;     /* service sees /mnt/ext1 (second external drive mounted) */
     int emu_custom;         /* PS5SX2 found in the custom folder */
     int custom_ok;          /* the custom folder's mount is reachable */
     char custom_root[256];  /* custom PS5SX2 PCSX2 root reported by the service */
@@ -267,7 +269,7 @@ typedef struct {
 
     /* download destination chooser (opened by Cross on the detail screen) */
     int drive_pick;         /* chooser overlay open */
-    int drive_sel;          /* highlighted choice: 0 internal, 1 external, 2 custom */
+    int drive_sel;          /* highlighted choice: 0 internal, 1 ext0, 2 ext1, 3 custom */
     int drive_last;         /* last confirmed choice this session */
 
     /* categories */
