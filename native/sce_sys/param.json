@@ -8,7 +8,7 @@
   "conceptId": "99421",
   "contentBadgeType": 1,
   "contentId": "UP9000-PPSA99421_00-PS2STORE0000001",
-  "contentVersion": "00.001.000",
+  "contentVersion": "00.002.000",
   "downloadDataSize": 256,
   "gameIntent": { "permittedIntents": [ { "intentType": "launchActivity" } ] },
   "localizedParameters": { "defaultLanguage": "en-US", "en-US": { "titleName": "ActionSTORE PS2" } },

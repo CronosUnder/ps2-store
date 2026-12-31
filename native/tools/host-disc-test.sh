@@ -47,8 +47,8 @@ gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno
     -DEMU_ROOT="\"$T/emu\"" \
     -DEMU_ROOT_EXT="\"$T/emu_ext\"" \
     -I"$SVC" -I"$SVC/vendor/cjson" \
-    "$SVC/ps2d.c" "$SVC/vendor/cjson/cJSON.c" \
-    -o "$T/ps2d_host" $(pkg-config --cflags --libs libcurl libarchive) -lpthread -lm
+    "$SVC/ps2d.c" "$SVC/ps2psn.c" "$SVC/vendor/cjson/cJSON.c" \
+    -o "$T/ps2d_host" $(pkg-config --cflags --libs libcurl libarchive) -lcrypto -lpthread -lm
 
 ( cd "$T/www" && python3 -m http.server "$WWW_PORT" >/dev/null 2>&1 ) &
 WPID=$!

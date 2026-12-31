@@ -42,6 +42,7 @@
 #define _GNU_SOURCE
 #endif
 #include "svc.h"
+#include "ps2psn.h"
 #include "vendor/cjson/cJSON.h"
 #include "ca.h"
 #include <curl/curl.h>
@@ -71,7 +72,7 @@
 #include <ps5/kernel.h>
 #endif
 
-#define SVC_VERSION "0.1.0"
+#define SVC_VERSION "0.2.0"
 #define UA_DEFAULT "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 #define ACCEPT_LANG_HDR "Accept-Language: en-US,en;q=0.9"
 #define MAX_GAMES 14000
@@ -712,9 +713,10 @@ typedef struct {
     int dlc_off; /* range in g_dlcs */
     int ndlc;
     int kind;      /* 0 = PSN package, 1 = disc/archive source ("k":"disc") */
-    char rx[16];   /* disc resolver: "vimm", "direct" */
+    char rx[16];   /* disc resolver: "vimm", "direct", "psn" (PS2 Classic .pkg) */
     char fn[160];  /* disc: games-folder name (stem for <fn>.iso / .bin / ...) */
     long long mid; /* vimm media id (catalogue "mid"; 0 = the vault page's own default) */
+    char klic[40]; /* psn: 16-byte RAP key (hex) from the PSN-Content database */
 } game_t;
 
 #define MAX_GROUPS 8000
@@ -780,6 +782,8 @@ static int parse_variant(cJSON* o, game_t* g) {
     if ((x = cJSON_GetObjectItem(o, "rx")) && cJSON_IsString(x) && x->valuestring) snprintf(g->rx, sizeof g->rx, "%.15s", x->valuestring);
     if ((x = cJSON_GetObjectItem(o, "fn")) && cJSON_IsString(x) && x->valuestring) snprintf(g->fn, sizeof g->fn, "%.159s", x->valuestring);
     if ((x = cJSON_GetObjectItem(o, "mid")) && cJSON_IsNumber(x)) g->mid = (long long)x->valuedouble;
+    if ((x = cJSON_GetObjectItem(o, "kl")) && cJSON_IsString(x) && x->valuestring)
+        snprintf(g->klic, sizeof g->klic, "%.39s", x->valuestring);
     if (!cJSON_IsString(jtid) || !jtid->valuestring[0]) {
         if (g->kind != 1 || !g->fn[0]) return -1; /* disc entries may have no Title ID */
     }
@@ -1171,9 +1175,10 @@ typedef struct {
     int root;         /* emulator root this job writes to: 0 internal, 1 /mnt/ext1 */
     int skip_main;    /* the game is already installed: fetch only its missing DLCs */
     int kind;         /* 0 = PSN package, 1 = disc/archive (download -> extract -> games folder) */
-    char rx[16];      /* disc resolver: "vimm", "direct" */
+    char rx[16];      /* disc resolver: "vimm", "direct", "psn" */
     char fn[160];     /* disc: games-folder name (stem for <fn>.iso / .bin / ...) */
     long long mid;    /* disc: vimm media id */
+    char klic[40];    /* disc psn: 16-byte RAP key (hex) */
     int ndlc;
     dlc_t* dlc;       /* owned copy of the variant's DLC list */
     volatile int dlc_done;
@@ -2531,7 +2536,9 @@ static int html_find_attr(const char* html, const char* name, char* out, size_t 
 static int disc_resolve_url(job_t* j, char* out, size_t cap, char* referer, size_t refcap, char* err, size_t errcap) {
     out[0] = 0;
     if (referer && refcap) referer[0] = 0;
-    if (!j->rx[0] || !strcmp(j->rx, "direct")) {
+    if (!j->rx[0] || !strcmp(j->rx, "direct") || !strcmp(j->rx, "psn")) {
+        /* "psn" = a PS2 Classic .pkg from the PlayStation Store CDN: the URL
+           in the catalogue is the file itself, no landing page to resolve */
         snprintf(out, cap, "%s", j->pkg_url);
         if (!out[0]) { snprintf(err, errcap, "no download URL in the catalogue"); return -1; }
         return 0;
@@ -2782,6 +2789,42 @@ static void job_thread_disc(job_t* j, int root) {
         return;
     }
     if (j->cancel) { unlink(part); job_fail(j, "cancelled"); j->thread_running = 0; return; }
+
+    if (!strcmp(j->rx, "psn")) {
+        /* PS2 Classic .pkg from the PlayStation Store CDN: decrypt the
+           ISO.BIN.ENC inside it and write the disc image (.iso for DVD titles,
+           .bin for CD titles) straight into the games folder. The package is
+           not kept. */
+        char stem[900], stale[1000], outp[1000];
+        snprintf(stem, sizeof stem, "%s/%s", games_dir, j->fn);
+        snprintf(stale, sizeof stale, "%s.iso", stem);
+        update_rm_rf(stale);
+        snprintf(stale, sizeof stale, "%s.bin", stem);
+        update_rm_rf(stale);
+        job_set(j, JS_EXTRACT, "Decrypting the PlayStation Classic into PS5SX2 games...");
+        if (psn_classic_convert(part, j->klic, stem, outp, sizeof outp, err, sizeof err) != 0) {
+            unlink(part);
+            job_fail(j, err[0] ? err : "could not decrypt the PlayStation Classic package");
+            j->thread_running = 0;
+            return;
+        }
+        unlink(part); /* only the disc image stays in the games folder */
+        {
+            struct stat pst;
+            if (stat(outp, &pst) == 0) j->got = (long long)pst.st_size;
+        }
+        gscan_invalidate_all();
+        invalidate_counts();
+        pthread_mutex_lock(&g_jobs_lock);
+        j->state = JS_DONE;
+        snprintf(j->message, sizeof j->message, "In PS5SX2 games folder - open PS5SX2 to play");
+        j->error[0] = 0;
+        j->ended_ms = now_ms();
+        pthread_mutex_unlock(&g_jobs_lock);
+        slog("job %d: psn classic done: %s -> %s (%lld bytes)", j->id, j->tid, outp, j->got);
+        j->thread_running = 0;
+        return;
+    }
 
     job_set(j, JS_EXTRACT, "Extracting into PS5SX2 games folder...");
     update_rm_rf(staging);
@@ -3142,6 +3185,7 @@ static int create_download_job(int uid, int root, char* err, size_t errcap) {
     snprintf(slot->rx, sizeof slot->rx, "%s", copy.rx);
     snprintf(slot->fn, sizeof slot->fn, "%s", copy.fn);
     slot->mid = copy.mid;
+    snprintf(slot->klic, sizeof slot->klic, "%s", copy.klic);
     slot->ndlc = nd;
     slot->dlc = dlcopy;
     slot->state = JS_QUEUED;

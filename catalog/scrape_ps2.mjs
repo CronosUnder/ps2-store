@@ -311,7 +311,54 @@ async function scrapeRomsPedia() {
   return out;
 }
 
-const SOURCES = { vimm: scrapeVimm, 'ps3-roms': scrapePs3Roms, dlpsgame: scrapeDlps, romspedia: scrapeRomsPedia };
+// ---- PS3-Pro/PSN-Content: PlayStation Store PS2 Classics ------------------------------
+// The database's PS2 entries are the official "PS2 Classic" packages: a PS3 .pkg
+// on the PlayStation CDN plus the title's 16-byte RAP key. ps2d downloads the
+// .pkg and decrypts the disc image out of it (native/service/ps2psn.c); the
+// variant carries rx "psn" and the RAP key in "kl".
+async function scrapePsnClassics() {
+  const cached = cacheGet('psnclassics-ps2');
+  if (cached && !REFRESH) return cached;
+  const url =
+    'https://raw.githubusercontent.com/PS3-Pro/PSN-Content/master/resources/database/content/official/games.tsv';
+  const tsv = await httpText(url);
+  const lines = tsv.split(/\r?\n/);
+  const hdr = (lines[0] || '').split('\t').map((h) => h.trim().toLowerCase());
+  const col = (name) => hdr.indexOf(name.toLowerCase());
+  const iId = col('Title ID'), iReg = col('Region'), iName = col('Name'), iPkg = col('PKG direct link'),
+    iRap = col('RAP'), iCid = col('Content ID'), iSize = col('File Size');
+  const out = [];
+  for (const ln of lines.slice(1)) {
+    if (!ln) continue;
+    const c = ln.split('\t');
+    const name = String(c[iName] || '').trim();
+    if (!/\(PS2 Classics?\)\s*$/i.test(name)) continue;
+    let pkg = String(c[iPkg] || '').trim();
+    const rap = String(c[iRap] || '').trim();
+    if (!/^https?:\/\//i.test(pkg) || !/^[0-9a-fA-F]{32}$/.test(rap)) continue;
+    pkg = pkg.replace(/^https:\/\//i, 'http://'); // the CDN answers plain http (https handshake fails)
+    out.push({
+      tid: String(c[iId] || '').trim(),
+      region: String(c[iReg] || '').trim(),
+      name: name.replace(/\s*\(PS2 Classics?\)\s*$/i, '').trim(),
+      pkg,
+      rap: rap.toLowerCase(),
+      cid: String(c[iCid] || '').trim(),
+      size: Number(c[iSize] || 0) || 0,
+    });
+  }
+  cachePut('psnclassics-ps2', out);
+  console.log(`[psn] ${out.length} PS2 Classics (PS3-Pro/PSN-Content)`);
+  return out;
+}
+
+const SOURCES = {
+  vimm: scrapeVimm,
+  'ps3-roms': scrapePs3Roms,
+  dlpsgame: scrapeDlps,
+  romspedia: scrapeRomsPedia,
+  psn: scrapePsnClassics,
+};
 for (const [name, fn] of Object.entries(SOURCES)) {
   if (ONLY && !ONLY.has(name)) continue;
   try { await fn(); } catch (e) { console.log(`[${name}] FAILED: ${e.message}`); }

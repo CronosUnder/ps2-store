@@ -36,6 +36,7 @@ const readJson = (p, def) => { try { return JSON.parse(fs.readFileSync(p, 'utf8'
 
 const vimm = readJson(path.join(SOURCES, 'vimm-ps2.json'), []);
 const romspedia = readJson(path.join(SOURCES, 'romspedia-ps2.json'), []);
+const psnclassics = readJson(path.join(SOURCES, 'psnclassics-ps2.json'), []);
 const dlpsgame = readJson(path.join(SOURCES, 'dlpsgame-ps2.json'), []);
 const fkweb = readJson(path.join(SRC, 'fkweb-ps2.json'), []);
 const opl = readJson(path.join(SRC, 'opl-cfg.json'), {});
@@ -456,6 +457,46 @@ for (const r of romspedia) {
   romsAdded++;
 }
 
+// PS2 Classics from the PlayStation Store (PS3-Pro/PSN-Content database):
+// official .pkg packages + RAP key. The console service downloads the package
+// and decrypts the disc image out of it (rx "psn", RAP key in "kl"). They join
+// the vimm title they match (same canonical name) or stand as their own card.
+let psnAdded = 0;
+const PSN_REGION = { US: 'US', EU: 'EU', JP: 'JP', ASIA: 'ASIA' };
+for (const p of psnclassics) {
+  if (!p || !p.pkg || !p.rap || !p.name) continue;
+  const key = canonicalKey(p.name);
+  if (!key) continue;
+  let g = groups.get(key);
+  if (!g) { g = { key, variants: [] }; groups.set(key, g); }
+  if (g.variants.length >= 24) continue;
+  if (g.variants.some((v) => v.rx === 'psn' && v.tid === p.tid)) continue;
+  const meta = metaFor([], key);
+  const reg = PSN_REGION[p.region] || p.region || 'PSN';
+  const date = meta.date || '';
+  const v = {
+    id: nextId++,
+    tid: p.tid || '',
+    r: `${reg} PSN`,
+    sz: Number(p.size) || 0,
+    d: date,
+    ts: date ? Math.floor(Date.parse(date + 'T00:00:00Z') / 1000) || 0 : 0,
+    u: p.pkg,
+    rk: 'none',
+    cv: 0,
+    k: 'disc',
+    rx: 'psn',
+    fn: safeFn(`${p.name} (PSN Classic)`),
+    _genre: meta.genre,
+    _title: p.name,
+    _name: p.name,
+    _ver: '',
+    _kl: p.rap,
+  };
+  g.variants.push(v);
+  psnAdded++;
+}
+
 // ---- per-group output -----------------------------------------------------------------
 const MAX_VARS = 24;
 const out = [];
@@ -510,6 +551,7 @@ for (const g of groups.values()) {
       o.k = v.k; o.rx = v.rx; o.fn = v.fn;
       if (v._ver) o.ver = v._ver;
       if (v._mid) o.mid = v._mid;
+      if (v._kl) o.kl = v._kl;
       return o;
     }),
   };
@@ -544,6 +586,7 @@ if (dlpsgame.length) {
 stats.titles = out.length;
 stats.variants = out.reduce((a, e) => a + e.v.length, 0);
 stats.romspediaAdded = romsAdded;
+stats.psnClassicsAdded = psnAdded;
 stats.maxVarsInGroup = maxVars;
 console.log(JSON.stringify(stats, null, 1));
 console.log(`wrote ${out.length} titles (${stats.variants} variants, max ${maxVars} per title) -> ${path.relative(ROOT, OUT)} (${fs.statSync(OUT).size} bytes)`);

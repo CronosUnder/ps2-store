@@ -21,6 +21,7 @@ next start.
 - Top bar tabs (STORE, IN PS5SX2, DOWNLOADS), switched with L1 / R1
 - One card per game, all regional and multi-disc versions inside (US / EU / JP / Asia / Korea / Australia + Disc 1..N)
 - Disc-image titles from third-party hosts (vimm.net PS2 Vault, romspedia): the archive (7z / zip / rar) downloads, extracts safely into the PS5SX2 games folder as an `.iso` / `.bin` / `.img` / `.chd` / `.cso` / `.zso`, and the archive is deleted afterwards (unsafe paths inside an archive are refused)
+- PlayStation Store PS2 Classics (PS3-Pro/PSN-Content database, 298 titles): the official `.pkg` + RAP key downloads from the PlayStation CDN and the console service decrypts the disc image out of it (`.iso` for DVD titles, raw-CD `.bin` for CD titles); the package is deleted afterwards. These join the matching vimm title as an extra "PSN" version (63 titles exist only as PSN Classics)
 - Download destination picker: press X to choose the PS5 internal drive (`/data/PCSX2/games`) or external storage mounted at `/mnt/ext1` (`/mnt/ext1/PCSX2/games`), plus a custom folder
 - Download queue with pause / resume
 - In PS5SX2 tab in the top bar where games can be removed from the emulator's games folder with Square
@@ -58,6 +59,12 @@ Built by `catalog/scrape_ps2.mjs` + `catalog/build_catalog.mjs` (metadata cached
 - **vimm.net PS2 Vault** — the complete Redump PS2 disc set, per release (title, region,
   serial, version, size, media id). Download resolves per job to `dl2.vimm.net`.
 - **romspedia.com** — PS2 listing with direct zip links (titles not already in the Vault)
+- **PS3-Pro/PSN-Content** — PlayStation Store PS2 Classics (`resources/database/content/official/games.tsv`,
+  the `(PS2 Classic)` rows): title id, region, `.pkg` link and the 16-byte RAP key. The service
+  (`native/service/ps2psn.c`) reads the AES-128-CTR package, takes `USRDIR/ISO.BIN.ENC` out of it,
+  derives the content key from the RAP and decrypts the image (AES-128-CBC segments), strips the
+  LIMG trailer and writes `.iso` (2048-byte DVD image) or `.bin` (raw 2352-byte CD image).
+  Two rows have no usable key (`MISSING` / empty RAP) and are skipped
 - **dlpsgame.com** — PS2 posts kept only as a gap report (`data/candidates/dlpsgame-gaps.json`)
 - **ps3-roms.com** — PS2 console has no entries today
 

@@ -33,14 +33,14 @@ python3 "$ROOT/tools/sync_param.py"
 CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I$SVC -I$SVC/vendor/cjson -I$HB/include"
 
 CC="$SDK/bin/prospero-clang"
-for f in ps2d rwlock_shim dns_bound dns_wrap; do
+for f in ps2d ps2psn rwlock_shim dns_bound dns_wrap; do
     echo "compiling $f.c..."
     "$CC" $CFLAGS -c "$SVC/$f.c" -o "$BUILD/$f.o"
 done
 "$CC" -c "$SVC/vendor/cjson/cJSON.c" -O2 -w -I"$SVC/vendor/cjson" -o "$BUILD/cJSON.o"
 
 echo "linking ps2d.elf..."
-"$CC" -O2 "$BUILD/ps2d.o" "$BUILD/rwlock_shim.o" "$BUILD/dns_bound.o" "$BUILD/dns_wrap.o" "$BUILD/cJSON.o" \
+"$CC" -O2 "$BUILD/ps2d.o" "$BUILD/ps2psn.o" "$BUILD/rwlock_shim.o" "$BUILD/dns_bound.o" "$BUILD/dns_wrap.o" "$BUILD/cJSON.o" \
     -o "$BUILD/ps2d.elf" \
     -Wl,--wrap=getaddrinfo \
     -Wl,--wrap=pthread_rwlock_init -Wl,--wrap=pthread_rwlock_destroy \

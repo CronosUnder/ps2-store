@@ -19,7 +19,7 @@
 #include "audio.h"
 #include "brand_ps2.h"
 
-#define APP_VERSION "0.1.0"
+#define APP_VERSION "0.2.0"
 #define SERVICE_BASE "http://127.0.0.1:34283"
 /* The title's own package is mounted read-only at /app0 on every loader, so
    the bundled payloads live there. /data is only visible inside the sandbox
