@@ -23,7 +23,7 @@
 app_t app;
 job_t* g_job = NULL;
 job_t* g_status_job = NULL;
-job_t* g_cover_job = NULL;
+job_t* g_cover_jobs[COVER_SLOTS] = {0};
 job_t* g_jobs_job = NULL;
 job_t* g_inst_job = NULL;
 job_t* g_diag_job = NULL;
@@ -124,7 +124,31 @@ static void load_conf(void) {
         if (nl) *nl = 0;
         if (!strncmp(line, "autotest=", 9)) snprintf(app.autotest_uid, sizeof app.autotest_uid, "%s", line + 9);
         else if (!strncmp(line, "autoupdate=", 11)) app.autoupdate = atoi(line + 11) != 0;
+        else if (!strncmp(line, "music=", 6)) app.music_muted = !strcmp(line + 6, "off");
     }
+    fclose(f);
+}
+
+/* Rewrite CONF_FILE with the soundtrack state, keeping every other line
+   (autoupdate, autotest, anything the user put there). */
+void core_save_conf_music(void) {
+    char lines[64][200];
+    int n = 0;
+    FILE* f = fopen(CONF_FILE, "r");
+    if (f) {
+        char line[200];
+        while (n < 63 && fgets(line, sizeof line, f)) {
+            char* nl = strpbrk(line, "\r\n");
+            if (nl) *nl = 0;
+            if (!line[0] || !strncmp(line, "music=", 6)) continue;
+            snprintf(lines[n++], sizeof lines[0], "%s", line);
+        }
+        fclose(f);
+    }
+    f = fopen(CONF_FILE, "w");
+    if (!f) return;
+    for (int i = 0; i < n; i++) fprintf(f, "%s\n", lines[i]);
+    fprintf(f, "music=%s\n", app.music_muted ? "off" : "on");
     fclose(f);
 }
 
@@ -170,7 +194,7 @@ cover_entry_t* cover_find(int media) {
     return NULL;
 }
 
-static void cover_put(int media, void* tex, int w, int h) {
+static void cover_put(int media, void* tex, int w, int h, void* thumb) {
     int slot = -1, oldest = 0;
     unsigned int oldest_used = 0xFFFFFFFFu;
     for (int i = 0; i < COVER_CACHE; i++) {
@@ -180,11 +204,13 @@ static void cover_put(int media, void* tex, int w, int h) {
     if (slot < 0) {
         slot = oldest;
         if (app.covers[slot].tex) ui_img_free(app.covers[slot].tex);
+        if (app.covers[slot].thumb) SDL_FreeSurface((SDL_Surface*)app.covers[slot].thumb);
     }
     app.covers[slot].media = media;
     app.covers[slot].tex = tex;
     app.covers[slot].w = w;
     app.covers[slot].h = h;
+    app.covers[slot].thumb = thumb;
     app.covers[slot].last_used = ++app.cover_tick;
     app.covers[slot].born = SDL_GetTicks() ? SDL_GetTicks() : 1u;
 }
@@ -192,7 +218,9 @@ static void cover_put(int media, void* tex, int w, int h) {
 void cover_clear_all(void) {
     for (int i = 0; i < COVER_CACHE; i++) {
         if (app.covers[i].tex) ui_img_free(app.covers[i].tex);
+        if (app.covers[i].thumb) SDL_FreeSurface((SDL_Surface*)app.covers[i].thumb);
         app.covers[i].tex = NULL;
+        app.covers[i].thumb = NULL;
         app.covers[i].media = 0;
     }
 }
@@ -756,14 +784,25 @@ void request_catalog(int offset, int append) {
     app.cat_pending_append = append;
 }
 
+/* Up to COVER_SLOTS covers are fetched in parallel (was one at a time): on a
+   24-card screen that cuts the cover load time roughly fourfold. */
 void request_cover(int media) {
-    if (g_cover_job) return;
-    if (app.cover_pending_media == media) return;
+    if (media <= 0) return;
+    int slot = -1;
+    for (int i = 0; i < COVER_SLOTS; i++) {
+        if (app.cover_inflight[i] == media) return; /* already being fetched */
+        if (slot < 0 && !g_cover_jobs[i] && app.cover_inflight[i] == 0) slot = i;
+    }
+    if (slot < 0) return; /* all slots busy */
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_COVER;
     j->a = media;
-    if (start_job_slot(&g_cover_job, j)) app.cover_pending_media = media;
+    app.cover_inflight[slot] = media;
+    if (!start_job_slot(&g_cover_jobs[slot], j)) {
+        app.cover_inflight[slot] = 0;
+        return;
+    }
     app.last_cover_req_ms = SDL_GetTicks();
 }
 
@@ -1383,13 +1422,15 @@ void consume_job(job_t* j) {
             }
             app.cat_pending = 0;
             break;
-        case J_COVER:
-            app.cover_pending_media = 0;
+        case J_COVER: {
+            for (int i = 0; i < COVER_SLOTS; i++)
+                if (app.cover_inflight[i] == j->a) app.cover_inflight[i] = 0;
             if (j->ok && j->cover_buf) {
                 int w = 0, h = 0;
                 void* tex = ui_img_load(j->cover_buf, j->cover_len, &w, &h);
                 if (tex) {
-                    cover_put(j->cover_media, tex, w, h);
+                    void* th = ui_img_thumb(j->cover_buf, j->cover_len, 160);
+                    cover_put(j->cover_media, tex, w, h, th);
                     if (app.cover_dbg_logged < 3) {
                         app.cover_dbg_logged++;
                         logmsg("cover %d: loaded %dx%d (%zu bytes)", j->cover_media, w, h, j->cover_len);
@@ -1413,6 +1454,7 @@ void consume_job(job_t* j) {
                 }
             }
             break;
+        }
         case J_DETAIL:
             app.detail_pending = 0;
             if (j->ok && j->detail.valid) {
@@ -1591,7 +1633,7 @@ void consume_job(job_t* j) {
             if (j->ok) {
                 app.upd_apply_sent = 1;
                 app.upd_apply_at = SDL_GetTicks();
-                logmsg("update: updater sent to elfldr from %s - the app will restart", j->s1);
+                logmsg("update: updater sent to elfldr from %s - the app will close for the install", j->s1);
             } else {
                 app.upd_consent = 0;
                 app.upd_prompt_mode = 0;
@@ -1738,10 +1780,13 @@ static void seed_catalog_if_needed(void) {
 }
 
 void update_cover_prefetch(void) {
-    if (g_cover_job || !app.online) return;
+    if (!app.online) return;
+    int free_slot = 0;
+    for (int i = 0; i < COVER_SLOTS; i++)
+        if (!g_cover_jobs[i] && app.cover_inflight[i] == 0) free_slot = 1;
+    if (!free_slot) return;
     unsigned int now = SDL_GetTicks();
     if (app.cover_retry_at && (int)(now - app.cover_retry_at) < 0) return;
-    if (now - app.last_cover_req_ms < 30 && app.last_cover_req_ms != 0) return;
     if (app.screen == SCR_DETAIL) {
         if (app.d.id > 0 && app.d.cv && !cover_find(app.d.id) && !cover_is_bad(app.d.id)) request_cover(app.d.id);
         return;
@@ -1752,17 +1797,11 @@ void update_cover_prefetch(void) {
     if (last > app.n) last = app.n;
     if (app.sel >= 0 && app.sel < app.n) {
         cat_item_t* it = &app.items[app.sel];
-        if (it->cv && it->media > 0 && !cover_find(it->media) && !cover_is_bad(it->media)) {
-            request_cover(it->media);
-            return;
-        }
+        if (it->cv && it->media > 0 && !cover_find(it->media) && !cover_is_bad(it->media)) request_cover(it->media);
     }
     for (int i = first; i < last; i++) {
         cat_item_t* it = &app.items[i];
-        if (it->cv && it->media > 0 && !cover_find(it->media) && !cover_is_bad(it->media)) {
-            request_cover(it->media);
-            return;
-        }
+        if (it->cv && it->media > 0 && !cover_find(it->media) && !cover_is_bad(it->media)) request_cover(it->media);
     }
 }
 
@@ -1771,6 +1810,9 @@ void drain_slot(job_t** slot) {
         job_t* done_job = *slot;
         *slot = NULL;
         __sync_synchronize();
+        if (done_job->kind == J_COVER) {
+            /* consume_job clears the matching cover_inflight entry */
+        }
         consume_job(done_job);
         if (done_job->cover_buf) free(done_job->cover_buf);
         free(done_job);

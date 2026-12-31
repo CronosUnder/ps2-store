@@ -508,6 +508,18 @@ void pump_events(void) {
     }
 }
 
+/* ---- global keys: R3 (or the keyboard's R) mutes / unmutes the soundtrack ---- */
+
+void handle_global_input(void) {
+    if (g_hits[PB_R3]) {
+        app.music_muted = !app.music_muted;
+        audio_set_muted(app.music_muted);
+        app.music_note_ms = SDL_GetTicks() ? SDL_GetTicks() : 1u;
+        core_save_conf_music();
+        logmsg("music: %s", app.music_muted ? "muted" : "on");
+    }
+}
+
 /* ---- screen actions ---- */
 
 void open_detail_for_selected(void) {

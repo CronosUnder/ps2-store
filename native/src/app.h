@@ -19,7 +19,7 @@
 #include "audio.h"
 #include "brand_ps2.h"
 
-#define APP_VERSION "0.2.0"
+#define APP_VERSION "0.3.0"
 #define SERVICE_BASE "http://127.0.0.1:34283"
 /* The title's own package is mounted read-only at /app0 on every loader, so
    the bundled payloads live there. /data is only visible inside the sandbox
@@ -46,13 +46,19 @@
 #define UPD_LINE_LEN 256
 #define UPD_VIS_LINES 13
 
-#define COLS 6
-#define VIS_ROWS 2
-#define PAGE_SIZE 60
+/* denser poster wall: 8 x 3 = 24 games per screen (was 6 x 2 = 12) */
+#ifndef COLS
+#define COLS 8
+#endif
+#ifndef VIS_ROWS
+#define VIS_ROWS 3
+#endif
+#define PAGE_SIZE 72
 #define MAX_ITEMS 12288
-#define CAT_PAGE_MAX 60
-#define PREFETCH_ITEMS 16
+#define CAT_PAGE_MAX 72
+#define PREFETCH_ITEMS 24
 #define COVER_CACHE 96
+#define COVER_SLOTS 4
 #define MAX_JOBS_UI 12
 #define MAX_INST_UI 64
 #define MAX_VARIANTS 24
@@ -94,7 +100,7 @@ typedef struct {
     int media;   /* cover key = id */
     char title[220];
     char tid[16];
-    char region[48]; /* one or several regions: "US", "US · EU", ... */
+    char region[48]; /* one or several regions: "US", "US Β· EU", ... */
     char date[12];
     long long size;
     int nvar;    /* regional versions bundled in this title */
@@ -138,6 +144,7 @@ typedef struct {
     int media;
     void* tex;
     int w, h;
+    void* thumb; /* small ABGR8888 SDL_Surface* for the cached ambient backdrop */
     unsigned int last_used;
     unsigned int born;
 } cover_entry_t;
@@ -297,6 +304,7 @@ typedef struct {
     unsigned int last_cover_req_ms;
     unsigned int cover_retry_at; /* transient cover failure: wait before retrying */
     int cover_dbg_logged;
+    int cover_inflight[COVER_SLOTS]; /* media id currently being fetched, 0 = slot free */
 
     /* detail */
     detail_t d;
@@ -349,6 +357,8 @@ typedef struct {
 
     char autotest_uid[16];
     int autotest_started;
+    int music_muted; /* soundtrack muted (R3 / the top-right button); persisted in CONF_FILE */
+    unsigned int music_note_ms; /* ticks of the last mute toggle (top-bar flash) */
     int autoupdate; /* /data/ps2store.conf autoupdate=1: confirm the update prompt automatically (console test hook) */
     unsigned int last_cover_prefetch_ms;
 
@@ -390,7 +400,7 @@ typedef struct {
 extern app_t app;
 extern job_t* g_job;
 extern job_t* g_status_job;
-extern job_t* g_cover_job;
+extern job_t* g_cover_jobs[COVER_SLOTS];
 extern job_t* g_jobs_job;
 extern job_t* g_inst_job;
 extern job_t* g_diag_job;
@@ -439,6 +449,7 @@ cover_entry_t* cover_find(int media);
 int cover_is_bad(int media);
 void cover_clear_all(void);
 void core_load_conf(void);
+void core_save_conf_music(void);
 void core_seed_catalog(void);
 void core_run_ctl_queue(void);
 void core_autotest(void);
@@ -467,6 +478,7 @@ void draw_drive_picker(void);
 /* input.c */
 void pad_open(void);
 void input_update(Uint32 now);
+void handle_global_input(void);
 void pump_events(void);
 void handle_catalog_input(void);
 void handle_detail_input(void);

@@ -7,8 +7,11 @@
 //   1. stops the running ps2d service (POST /api/shutdown) and waits for it
 //   2. closes the running ActionSTORE PS2 title (PPSA99421)
 //   3. copies the staged PPSA99421/ tree over /data/homebrew/PPSA99421
-//   4. records the applied release tag and relaunches PPSA99421 (retrying the
-//      launch until the system accepts it)
+//   4. records the applied release tag and shows a PS5 notification telling
+//      the player the update is installed and to open ActionSTORE PS2 again.
+//      (v0.3.0: the updater no longer relaunches the title itself - the old
+//      relaunch failed/raced the content scan, so the player starts the app
+//      when they are ready.)
 //
 // Build: prospero-clang -O2 updater.c -lSceUserService -lSceSystemService -lSceSysmodule -lSceNet -o updater.elf
 #define _GNU_SOURCE
@@ -320,44 +323,6 @@ static void kill_title(void) {
     }
 }
 
-static int launch_title(void) {
-    sceUserServiceInitialize(0);
-    int uid = -1;
-    sceUserServiceGetForegroundUser(&uid);
-    for (int attempt = 1; attempt <= 12; attempt++) {
-        lnc_nat_t p;
-        memset(&p, 0, sizeof p);
-        p.size = sizeof p;
-        p.user_id = uid;
-        unsigned rc = (unsigned)sceLncUtilLaunchApp(TITLE_ID, 0, &p);
-        if (rc < 0x80000000u) {
-            sceLncUtilSetAppFocus(rc, 0);
-            char msg[80];
-            snprintf(msg, sizeof msg, "relaunched PPSA99421 rc=0x%x", rc);
-            ulog(msg);
-            return 1;
-        }
-        char msg[96];
-        snprintf(msg, sizeof msg, "relaunch attempt %d failed rc=0x%x", attempt, rc);
-        ulog(msg);
-        if (rc == 0x80940031u) break; /* title not installed: retrying cannot help */
-        if (rc == 0x80940033u) {
-            /* INVALID_CONTENTS_LOCATION: the console is still re-scanning the
-               freshly copied app folder. Seen in the logs: every 2 s retry
-               failed for 20 s, then the title opened on its own a few seconds
-               later once the scan finished. Give it up to ~90 s. */
-            if (attempt < 12) sleep(attempt <= 2 ? 6 : 10);
-            continue;
-        }
-        if (attempt < 12) {
-            if (rc == 0x8094000cu || rc == 0x80940010u) kill_title();
-            sleep(2);
-        }
-    }
-    ulog("relaunch PPSA99421 failed");
-    return 0;
-}
-
 int main(void) {
     mkdir_p("/data/ps2store");
     mkdir_p(UPDATE_DIR);
@@ -412,17 +377,23 @@ int main(void) {
     }
 
     sleep(1);
-    /* Anything that restarted while we copied must not race the relaunch. */
+    /* Make sure no old instance of the title is left running against the swapped
+       package. The updater does not relaunch the app: it notifies the player and
+       they open ActionSTORE PS2 again on their own when they are ready. */
     kill_title();
     sleep(1);
-    int launched = launch_title();
     if (!applied) {
-        notify_toast("ActionSTORE PS2 update failed", "Open ActionSTORE PS2 and try the update again");
-    } else if (!launched) {
-        char title[160], body[200];
-        snprintf(title, sizeof title, "ActionSTORE PS2 updated %s", tag);
-        snprintf(body, sizeof body, "Please open ActionSTORE PS2 again to finish");
-        notify_toast(title, body);
+        notify_toast("ActionSTORE PS2 update failed",
+                     "The files could not be replaced - open ActionSTORE PS2 and try the update again");
+        return 1;
     }
-    return (failed || !launched) ? 1 : 0;
+    {
+        char title[160], body[260];
+        snprintf(title, sizeof title, "ActionSTORE PS2 updated to %s", tag);
+        snprintf(body, sizeof body,
+                 "Update installed - open ActionSTORE PS2 again to start the new version");
+        notify_toast(title, body);
+        ulog("update installed - notification shown, waiting for the player to open the app");
+    }
+    return 0;
 }

@@ -9,10 +9,11 @@
 #include <ctype.h>
 #include <math.h>
 
-/* catalogue layout: full-width poster wall under the horizontal menus */
-#define GRID_GAP_X 20
-#define GRID_COVER_H 312
-#define GRID_ROW_GAP 18
+/* catalogue layout: full-width poster wall under the horizontal menus.
+   8 columns x 3 rows = 24 games per screen (v0.3.0; was 6 x 2 = 12). */
+#define GRID_GAP_X 16
+#define GRID_COVER_H 212
+#define GRID_ROW_GAP 12
 #define GRID_Y0 288
 
 /* downloads screen list */
@@ -23,33 +24,40 @@
 
 /* ------------------------------------------------------------------ basics */
 
-static void draw_soft_orb(float cx, float cy, float r, uint32_t rgb, int alpha) {
-    for (int i = 0; i < 12; i++) {
-        float rr = r * (1.0f - i * 0.075f);
-        int a = alpha * (i + 1) / 12;
-        if (a <= 0) continue;
-        ui_circle(cx, cy, rr, ((uint32_t)a << 24) | (rgb & 0xFFFFFFu));
-    }
-}
+/* Cached background: the gradient + orbs + ambient cover are composed once per
+   selection in ui.c and drawn with a single texture copy (the old per-frame
+   gradient/orb/cover blending was the main reason the UI felt slow). */
+static void draw_background(void) { ui_bg_draw(); }
 
-static void draw_background(void) {
-    ui_gradient_v(0, 0, 1920, 1080, C_BG1, C_BG0);
-    /* faint top sheen + whisper of the Action Man fire-orange in the corner */
-    ui_gradient_v(0, 0, 1920, 240, 0x0DFFFFFFu, 0x00FFFFFFu);
-    ui_gradient_h(1360, 0, 560, 260, 0x00FF7A1Au, 0x0FFF7A1Au);
-    double t = now_sec();
-    draw_soft_orb(1580.0f + (float)cos(t * 0.13) * 170.0f, 220.0f + (float)sin(t * 0.17) * 90.0f, 320.0f,
-                  0xFF7A1Au, 0x12);
-    draw_soft_orb(230.0f + (float)cos(t * 0.10 + 1.7) * 150.0f, 860.0f + (float)sin(t * 0.12 + 0.6) * 100.0f,
-                  280.0f, 0xC7CEDBu, 0x08);
-    ui_gradient_h(0, 0, 560, 2, 0xD9FF7A1Au, 0x00FF7A1Au);
-}
-
-static void draw_ambient_cover(int media, int alpha, uint32_t veil_top, uint32_t veil_bottom) {
+static void draw_screen_bg(int key, int media, int alpha, uint32_t veil_top, uint32_t veil_bottom) {
     cover_entry_t* ce = media > 0 ? cover_find(media) : NULL;
-    if (!ce || !ce->tex) return;
-    ui_img_draw_cover_alpha(ce->tex, ce->w, ce->h, 700, -120, 1220, 1320, alpha);
-    ui_gradient_v(0, 0, 1920, 1080, veil_top, veil_bottom);
+    if (ce && ce->thumb) ui_bg_set_ambient(key, ce->thumb, alpha, veil_top, veil_bottom);
+    else ui_bg_clear_ambient();
+    ui_bg_draw();
+}
+
+/* Compact region chip text for the narrow 8-column cards: "US · EU · JP" ->
+   "US+2" (first region word + count of the others). */
+static void region_chip_text(const char* r, char* out, size_t cap) {
+    if (!r || !r[0]) { snprintf(out, cap, "PS2"); return; }
+    const char* sep = strstr(r, " · ");
+    if (!sep) {
+        size_t n = 0;
+        while (r[n] && r[n] != ' ' && n + 1 < cap && n < 16) { out[n] = r[n]; n++; }
+        out[n] = 0;
+        return;
+    }
+    int more = 1;
+    const char* p = sep;
+    while ((p = strstr(p, " · ")) != NULL) { more++; p += 3; }
+    char first[16];
+    size_t n = (size_t)(sep - r);
+    for (size_t i = 0; i < n && i < sizeof first - 1; i++) first[i] = r[i];
+    if (n > sizeof first - 1) n = sizeof first - 1;
+    first[n] = 0;
+    for (size_t i = 0; first[i]; i++)
+        if (first[i] == ' ') { first[i] = 0; break; }
+    snprintf(out, cap, "%s+%d", first, more);
 }
 
 static void draw_cover_placeholder(int x, int y, int w, int h, const char* title) {
@@ -127,6 +135,32 @@ static void draw_brand_mark(int x, int y, int s) {
 /* ------------------------------------------------------------------ top bar (horizontal) */
 
 static int cat_is_in_ps5sx3(void);
+
+/* speaker glyph + MUSIC ON / MUSIC OFF pill at the far right of the top bar.
+   R3 (keyboard R) toggles the soundtrack; the pill flashes green/amber when it
+   changes. */
+static void draw_speaker_glyph(int x, int cy, uint32_t col, int muted) {
+    ui_round_rect(x, cy - 4, 6, 8, 2, col);
+    for (int i = 0; i < 6; i++) {
+        int h = 8 + i * 3;
+        ui_round_rect(x + 6 + i * 2, cy - h / 2, 2, h, 1, col);
+    }
+    if (muted) ui_line((float)(x + 16), (float)(cy - 6), (float)(x + 26), (float)(cy + 6), 2.4f, C_RED);
+    else ui_circle((float)(x + 25), (float)cy, 3.2f, col);
+}
+
+static void draw_mute_button(int x, int y, int w, int h) {
+    int muted = audio_muted();
+    unsigned int age = app.music_note_ms ? (unsigned int)(SDL_GetTicks() - app.music_note_ms) : 99999u;
+    int flash = age < 1800u;
+    ui_round_rect(x, y, w, h, h / 2, muted ? 0x12FFFFFFu : C_FIELD);
+    ui_round_rect_outline(x, y, w, h, h / 2, flash ? 2 : 1,
+                          flash ? (muted ? C_AMBER : C_GREEN) : (muted ? 0x33FFFFFFu : 0x44FF7A1Au));
+    int cy = y + h / 2;
+    draw_speaker_glyph(x + 16, cy, muted ? C_MUTED : C_ACCENT2, muted);
+    const char* lbl = muted ? "MUSIC OFF" : "MUSIC ON";
+    ui_text(F_TINY, x + 54, y + (h - ui_text_h(F_TINY)) / 2 - 1, lbl, muted ? C_TEXT3 : C_TEXT2);
+}
 
 static int draw_nav_tab(int x, int y, int h, const char* label, int active, int badge) {
     char b[16] = "";
@@ -222,10 +256,14 @@ static void draw_topbar(void) {
             snprintf(usuf, sizeof usuf, "  ·  checking for updates");
         if (usuf[0]) strncat(l2, usuf, sizeof l2 - strlen(l2) - 1);
     }
+    /* soundtrack mute button, far right; the status cluster sits to its left */
+    int mb_w = 150, mb_h = 42, mb_x = CR - mb_w, mb_y = 28;
+    draw_mute_button(mb_x, mb_y, mb_w, mb_h);
+    int sright = mb_x - 22;
     int w1 = ui_text_w(F_SM, l1);
-    ui_text_right(F_SM, CR, 21, l1, C_TEXT2);
-    ui_circle((float)(CR - w1 - 16), 21.0f + (float)ui_text_h(F_SM) * 0.5f + 1.0f, 5.0f, dot);
-    ui_text_right(F_SMALL, CR, 54, l2, C_TEXT3);
+    ui_text_right(F_SM, sright, 21, l1, C_TEXT2);
+    ui_circle((float)(sright - w1 - 16), 21.0f + (float)ui_text_h(F_SM) * 0.5f + 1.0f, 5.0f, dot);
+    ui_text_right(F_SMALL, sright, 54, l2, C_TEXT3);
     ui_rect(0, TOPBAR_H - 1, 1920, 1, C_LINE);
 }
 
@@ -327,9 +365,10 @@ static int cat_is_in_ps5sx3(void) {
 }
 
 void draw_catalog(void) {
-    draw_background();
     if (app.online && app.n > 0 && app.sel >= 0 && app.sel < app.n)
-        draw_ambient_cover(app.items[app.sel].media, 0x40, 0xA8050506u, 0xE8050506u);
+        draw_screen_bg(app.items[app.sel].media, app.items[app.sel].media, 0x40, 0xA8050506u, 0xE8050506u);
+    else
+        draw_background();
     draw_topbar();
     if (!app.online) { draw_service_starting(); return; }
 
@@ -414,6 +453,7 @@ void draw_catalog(void) {
         hints[nh++] = (hint_t){"X", "Open game"};
         hints[nh++] = (hint_t){"L1/R1", "Tab"};
         hints[nh++] = (hint_t){"L2/R2", "Category"};
+        hints[nh++] = (hint_t){"R3", "Music"};
         hints[nh++] = (hint_t){"△", "Search"};
         if (cat_is_in_ps5sx3()) hints[nh++] = (hint_t){"OPTIONS", "Downloads"};
         else hints[nh++] = (hint_t){"□", "Downloads"};
@@ -423,7 +463,7 @@ void draw_catalog(void) {
         return;
     }
 
-    /* poster wall: 6 x 2 tall posters */
+    /* poster wall: 8 x 3 compact posters (24 games per screen) */
     const int gap_x = GRID_GAP_X;
     const int card_w = (mw - gap_x * (COLS - 1)) / COLS;
     const int cover_h = GRID_COVER_H;
@@ -466,7 +506,8 @@ void draw_catalog(void) {
 
             /* top-right: region chip; top-left: state badge or "N VERSIONS" */
             {
-                const char* pl = it->region[0] ? it->region : "PS2";
+                char pl[24];
+                region_chip_text(it->region, pl, sizeof pl);
                 int w2 = ui_text_w(F_TINY, pl) + 18;
                 int bx = px2 + card_w - 10 - w2;
                 ui_round_rect(bx, py2 + 10, w2, 26, 8, 0xCC08080Au);
@@ -488,7 +529,7 @@ void draw_catalog(void) {
                 ui_text(F_TINY, px2 + 21, py2 + 10 + (26 - ui_text_h(F_TINY)) / 2 - 1, vb, C_ACCENT2);
             }
 
-            ui_text_clip(F_SM, px2 + 12, py2 + cover_h - 62, card_w - 24, it->title,
+            ui_text_clip(F_SMALL, px2 + 10, py2 + cover_h - 56, card_w - 20, it->title,
                          sel ? C_TEXT : 0xFFE4E4E4u);
             char line2[128] = {0};
             uint32_t l2col = C_TEXT3;
@@ -501,19 +542,19 @@ void draw_catalog(void) {
                 else snprintf(line2, sizeof line2, "Starting download…");
                 l2col = C_ACCENT2;
             } else if (it->state == 1 || it->state == 2) {
-                snprintf(line2, sizeof line2, "In games folder · open PS5SX2");
+                snprintf(line2, sizeof line2, "In PS5SX2 games folder");
                 l2col = C_ACCENT2;
             } else if (it->date[0]) {
                 fmt_date(it->date, line2, sizeof line2);
             }
-            if (line2[0]) ui_text_clip(F_TINY, px2 + 12, py2 + cover_h - 34, card_w - 24, line2, l2col);
+            if (line2[0]) ui_text_clip(F_TINY, px2 + 10, py2 + cover_h - 30, card_w - 20, line2, l2col);
         }
     }
 
     /* thin position rail on the right edge */
     if (app.total > VIS_ROWS * COLS) {
         const int rx = CR + 10, rw = 4;
-        const int ry = gy0, rh = cover_h + row_gap + cover_h;
+        const int ry = gy0, rh = VIS_ROWS * cover_h + (VIS_ROWS - 1) * row_gap;
         int rows_total = (app.total + COLS - 1) / COLS;
         if (rows_total < VIS_ROWS) rows_total = VIS_ROWS;
         ui_round_rect(rx, ry, rw, rh, 2, 0x1AFFFFFFu);
@@ -536,9 +577,10 @@ void draw_catalog(void) {
     hints[nh++] = (hint_t){"X", "Open game"};
     hints[nh++] = (hint_t){"L1/R1", "Tab"};
     hints[nh++] = (hint_t){"L2/R2", "Category"};
+    hints[nh++] = (hint_t){"R3", "Music"};
     hints[nh++] = (hint_t){"△", "Search"};
     if (cat_is_in_ps5sx3()) {
-        hints[nh++] = (hint_t){"□", "Remove from PS5SX2"};
+        hints[nh++] = (hint_t){"□", "Remove"};
         hints[nh++] = (hint_t){"OPTIONS", "Downloads"};
     } else {
         hints[nh++] = (hint_t){"□", "Downloads"};
@@ -637,8 +679,10 @@ static void draw_info_row(int x, int y, int w, const char* label, const char* va
 }
 
 void draw_detail(void) {
-    draw_background();
-    if (app.d.id > 0) draw_ambient_cover(app.d.id, 0x50, 0xA8050506u, 0xF0050506u);
+    if (app.d.id > 0)
+        draw_screen_bg(1000000 + app.d.id, app.d.id, 0x50, 0xA8050506u, 0xF0050506u);
+    else
+        draw_background();
     draw_topbar();
     if (!app.online) { draw_service_starting(); return; }
 
@@ -844,6 +888,7 @@ void draw_detail(void) {
         hints[nh++] = (hint_t){"□", "Downloads"};
     }
     hints[nh++] = (hint_t){"L1/R1", "Tab"};
+    hints[nh++] = (hint_t){"R3", "Music"};
     hints[nh++] = (hint_t){"O", "Back"};
     draw_hints(hints, nh);
 }
@@ -1063,6 +1108,7 @@ void draw_downloads(void) {
         if (!job_terminal(st)) hints[nh++] = (hint_t){"□", "Cancel"};
         if (app.ndl > 1) hints[nh++] = (hint_t){"↑↓", "Select"};
     }
+    hints[nh++] = (hint_t){"R3", "Music"};
     hints[nh++] = (hint_t){"L1/R1", "Tab"};
     hints[nh++] = (hint_t){"O", "Back"};
     draw_hints(hints, nh);
@@ -1232,7 +1278,9 @@ void draw_update_prompt(void) {
         if (maxs > 0)
             ui_text(F_SMALL, ix, py + ph - 62, "D-pad Up / Down scrolls the release notes", C_TEXT3);
         else if (ready)
-            ui_text(F_SMALL, ix, py + ph - 62, "The console will restart into the new version", C_TEXT3);
+            ui_text(F_SMALL, ix, py + ph - 62,
+                    "Installing closes ActionSTORE PS2 - open it again from the home screen when you get the notification",
+                    C_TEXT3);
 
         /* prominent in-panel install button */
         {
@@ -1269,15 +1317,15 @@ void draw_update_prompt(void) {
     unsigned int apply_age = (app.upd_apply_sent && app.upd_apply_at)
                                  ? (unsigned int)(SDL_GetTicks() - app.upd_apply_at) : 0;
     if (app.upd_apply_sent && apply_age > 30000u)
-        snprintf(sub, sizeof sub, "The update is downloaded  ·  close ActionSTORE PS2 and open it again to install it");
+        snprintf(sub, sizeof sub, "The update is installing  ·  ActionSTORE PS2 will close  ·  open it again when the notification appears");
     else if (app.upd_apply_sent)
-        snprintf(sub, sizeof sub, "%s is installing  ·  ActionSTORE PS2 will restart in a moment", vtag);
+        snprintf(sub, sizeof sub, "%s is installing  ·  ActionSTORE PS2 will close, then open it again", vtag);
     else if (ready)
         snprintf(sub, sizeof sub, "%s is downloaded  ·  waiting for active downloads to finish, then installing", vtag);
     else if (!strcmp(state, "extracting"))
-        snprintf(sub, sizeof sub, "Unpacking %s  ·  the app will restart automatically", vtag);
+        snprintf(sub, sizeof sub, "Unpacking %s  ·  the update installs next and the app closes", vtag);
     else if (!strcmp(state, "downloading"))
-        snprintf(sub, sizeof sub, "Fetching %s from GitHub  ·  the app will restart automatically", vtag);
+        snprintf(sub, sizeof sub, "Fetching %s from GitHub  ·  the update installs next and the app closes", vtag);
     else if (!strcmp(state, "error"))
         snprintf(sub, sizeof sub, "%s could not be installed", vtag);
     else
@@ -1316,8 +1364,8 @@ void draw_update_prompt(void) {
             fmt_bytes(app.upd_total, b, sizeof b);
             snprintf(line, sizeof line, "%s / %s  ·  %d%%", a, b, pct);
         } else if (app.upd_apply_sent) {
-            snprintf(line, sizeof line, "%s", apply_age > 30000u ? "Close and reopen ActionSTORE PS2 to finish"
-                                                                   : "Launching the updater…");
+            snprintf(line, sizeof line, "%s", apply_age > 30000u ? "Installing - open ActionSTORE PS2 again when it closes"
+                                                                   : "Installing · the app will close");
         } else if (ready) {
             snprintf(line, sizeof line, "Ready to install · waiting for downloads to finish");
         } else if (!strcmp(state, "extracting")) {

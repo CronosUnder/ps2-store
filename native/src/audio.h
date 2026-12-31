@@ -5,3 +5,6 @@
 int  audio_init(void);
 void audio_shutdown(void);
 int  audio_ok(void);
+int  audio_muted(void);
+void audio_set_muted(int m);
+void audio_toggle(void);

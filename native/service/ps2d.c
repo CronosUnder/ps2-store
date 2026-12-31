@@ -72,7 +72,7 @@
 #include <ps5/kernel.h>
 #endif
 
-#define SVC_VERSION "0.2.0"
+#define SVC_VERSION "0.3.0"
 #define UA_DEFAULT "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 #define ACCEPT_LANG_HDR "Accept-Language: en-US,en;q=0.9"
 #define MAX_GAMES 14000
@@ -679,6 +679,52 @@ static int http_get_mem(const char* url, membuf_t* m, long* status_out, int time
     return http_get_mem_eff(url, m, status_out, timeout, NULL, 0);
 }
 
+/* Small form POST into memory (romsfun's admin-ajax ticket calls). Returns 0
+   on HTTP 200 with the body in m, -1 otherwise. referer may be NULL. */
+static int http_post_mem(const char* url, const char* referer, const char* form, membuf_t* m, long* status_out,
+                         int timeout) {
+    if (status_out) *status_out = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        CURL* c = curl_new();
+        if (!c) return -1;
+        curl_common(c, timeout);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        m->len = 0;
+        if (m->data) m->data[0] = 0;
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, m);
+        curl_easy_setopt(c, CURLOPT_POST, 1L);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, form);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(form));
+        struct curl_slist* hdr = NULL;
+        hdr = curl_slist_append(hdr, "Accept: */*");
+        hdr = curl_slist_append(hdr, "Content-Type: application/x-www-form-urlencoded; charset=UTF-8");
+        hdr = curl_slist_append(hdr, "X-Requested-With: XMLHttpRequest");
+        if (referer && referer[0]) {
+            char rb[800];
+            snprintf(rb, sizeof rb, "Referer: %s", referer);
+            hdr = curl_slist_append(hdr, rb);
+        }
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+        struct curl_slist* pin = attempt == 0 ? doh_pin(url, NULL) : doh_pin(url, &(int){0});
+        if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
+        CURLcode rc = curl_easy_perform(c);
+        long st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        if (pin) curl_slist_free_all(pin);
+        curl_slist_free_all(hdr);
+        curl_dispose(c);
+        if (status_out) *status_out = st;
+        if (rc == CURLE_OK && st == 200) return 0;
+        {
+            char host[128];
+            if (dl_url_host(url, host, sizeof host)) dns_cache_forget(host);
+        }
+        usleep(300000);
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ catalogue */
 /* One line of catalog.jsonl = one TITLE with its regional variants:
      {"id":165,"t":"1942: Joint Strike","v":[{"id":165,"tid":"NPUB30024",...},{"id":1475,...}]}
@@ -717,6 +763,15 @@ typedef struct {
     char fn[160];  /* disc: games-folder name (stem for <fn>.iso / .bin / ...) */
     long long mid; /* vimm media id (catalogue "mid"; 0 = the vault page's own default) */
     char klic[40]; /* psn: 16-byte RAP key (hex) from the PSN-Content database */
+    /* download mirrors tried before the catalogue source (vimm's dl2 file host
+       for PS2 answers HTTP 500; these keep the game downloadable):
+       "mu"/"mn" = a direct file URL (CHD Station .chd, romspedia archive),
+       "rs" = romsfun.com coordinates "slug/gid/n" (its link is minted per job). */
+    char mu[640];
+    char mn[24];
+    char rs[96];
+    long long rs_gid;
+    int rs_n;
 } game_t;
 
 #define MAX_GROUPS 8000
@@ -782,6 +837,22 @@ static int parse_variant(cJSON* o, game_t* g) {
     if ((x = cJSON_GetObjectItem(o, "rx")) && cJSON_IsString(x) && x->valuestring) snprintf(g->rx, sizeof g->rx, "%.15s", x->valuestring);
     if ((x = cJSON_GetObjectItem(o, "fn")) && cJSON_IsString(x) && x->valuestring) snprintf(g->fn, sizeof g->fn, "%.159s", x->valuestring);
     if ((x = cJSON_GetObjectItem(o, "mid")) && cJSON_IsNumber(x)) g->mid = (long long)x->valuedouble;
+    if ((x = cJSON_GetObjectItem(o, "mu")) && cJSON_IsString(x) && x->valuestring)
+        snprintf(g->mu, sizeof g->mu, "%.639s", x->valuestring);
+    if ((x = cJSON_GetObjectItem(o, "mn")) && cJSON_IsString(x) && x->valuestring)
+        snprintf(g->mn, sizeof g->mn, "%.23s", x->valuestring);
+    if ((x = cJSON_GetObjectItem(o, "rs")) && cJSON_IsString(x) && x->valuestring) {
+        /* "slug/gid/n" */
+        const char* s1 = strchr(x->valuestring, '/');
+        const char* s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+        if (s1 && s2 && s1 - x->valuestring < (long)sizeof g->rs) {
+            snprintf(g->rs, sizeof g->rs, "%.*s", (int)(s1 - x->valuestring), x->valuestring);
+            g->rs_gid = atoll(s1 + 1);
+            g->rs_n = atoi(s2 + 1);
+            if (g->rs_gid <= 0 || g->rs_n <= 0) g->rs_gid = 0;
+            if (!g->mn[0]) snprintf(g->mn, sizeof g->mn, "romsfun");
+        }
+    }
     if ((x = cJSON_GetObjectItem(o, "kl")) && cJSON_IsString(x) && x->valuestring)
         snprintf(g->klic, sizeof g->klic, "%.39s", x->valuestring);
     if (!cJSON_IsString(jtid) || !jtid->valuestring[0]) {
@@ -1179,6 +1250,11 @@ typedef struct {
     char fn[160];     /* disc: games-folder name (stem for <fn>.iso / .bin / ...) */
     long long mid;    /* disc: vimm media id */
     char klic[40];    /* disc psn: 16-byte RAP key (hex) */
+    char mu[640];     /* disc mirror: direct URL (chdstation .chd / romspedia archive) */
+    char mn[24];      /* disc mirror name */
+    char rs[96];      /* disc mirror: romsfun slug */
+    long long rs_gid; /* disc mirror: romsfun game id (>0 = resolve via romsfun) */
+    int rs_n;         /* disc mirror: romsfun file number */
     int ndlc;
     dlc_t* dlc;       /* owned copy of the variant's DLC list */
     volatile int dlc_done;
@@ -1386,11 +1462,12 @@ static int pkg_magic_ok(const char* path) {
 /* Single-connection download (resumes with Range from the file size). Used for
    small packages and as the fallback when the server ignores Range. */
 static int download_single_stream(job_t* j, const char* url, const char* part, long long expected, int check_magic,
-                                  const char* referer, char* err, size_t errcap) {
+                                  const char* referer, char* err, size_t errcap, int max_attempts) {
     int attempt = 0;
     int doh_tried = 0;
     int rl = 0;
-    while (attempt < 8) {
+    if (max_attempts < 1) max_attempts = 1;
+    while (attempt < max_attempts) {
         if (j->cancel) { unlink(part); snprintf(err, errcap, "cancelled"); return -1; }
         if (j->paused) {
             job_wait_if_paused(j);
@@ -1439,6 +1516,8 @@ static int download_single_stream(job_t* j, const char* url, const char* part, l
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 512L * 1024L); /* fewer read/write syscalls on the console */
+        curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, NULL);    /* raw bytes: no gzip transfer-encoding mismatch */
         char curl_err[CURL_ERROR_SIZE];
         curl_err[0] = 0;
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, curl_err);
@@ -1542,6 +1621,11 @@ static int download_single_stream(job_t* j, const char* url, const char* part, l
             if (j->cancel) { unlink(part); snprintf(err, errcap, "cancelled"); return -1; }
             continue;
         }
+        if (status == 404 || status == 403 || status == 410) {
+            /* a permanent "not here": another attempt just wastes time */
+            snprintf(err, errcap, "download failed: HTTP %ld", status);
+            return -1;
+        }
         if (!doh_tried && rc == CURLE_COULDNT_RESOLVE_HOST) {
             slog("job %d: console DNS failed for the download host - retrying pinned to DoH addresses", j->id);
             doh_tried = 1;
@@ -1570,9 +1654,9 @@ static int download_single_stream(job_t* j, const char* url, const char* part, l
    Range (HTTP 200 instead of 206) makes the caller fall back to the classic
    single-stream downloader. */
 
-#define DL_SEGS 6
-#define DL_SEG_MIN_FILE (24LL * 1024 * 1024) /* smaller packages stay single-stream */
-#define DL_SEG_MIN_LEN (2LL * 1024 * 1024)
+#define DL_SEGS 8
+#define DL_SEG_MIN_FILE (8LL * 1024 * 1024) /* smaller packages stay single-stream */
+#define DL_SEG_MIN_LEN (1LL * 1024 * 1024)
 
 typedef struct {
     long long start, end; /* inclusive byte range */
@@ -1760,6 +1844,8 @@ static void* seg_worker(void* arg) {
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 512L * 1024L);
+        curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, NULL);
         char curl_err[CURL_ERROR_SIZE];
         curl_err[0] = 0;
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, curl_err);
@@ -1961,6 +2047,142 @@ static int download_segmented_once(job_t* j, const char* url, const char* part, 
     }
     unlink(state_path);
     return 0;
+}
+
+/* ---- generic parallel download for disc files / mirrors --------------------- */
+
+typedef struct {
+    long status;
+    long long total;
+} probe_t;
+
+static size_t probe_header_cb(char* data, size_t size, size_t n, void* ud) {
+    probe_t* p = (probe_t*)ud;
+    size_t len = size * n;
+    char line[512];
+    size_t take = len < sizeof line - 1 ? len : sizeof line - 1;
+    memcpy(line, data, take);
+    line[take] = 0;
+    if (!strncmp(line, "HTTP/", 5)) {
+        char* sp = strchr(line, ' ');
+        p->status = sp ? atol(sp + 1) : 0;
+    } else if (!strncasecmp(line, "Content-Range:", 14)) {
+        const char* slash = strrchr(line, '/');
+        if (slash && slash[1] && slash[1] != '*') {
+            long long t = atoll(slash + 1);
+            if (t > 0) p->total = t;
+        }
+    } else if (!strncasecmp(line, "Content-Length:", 15) && p->status == 200) {
+        long long t = atoll(line + 15);
+        if (t > 0) p->total = t;
+    }
+    return len;
+}
+
+static size_t probe_discard_cb(char* d, size_t a, size_t b, void* u) {
+    (void)d;
+    (void)u;
+    return a * b;
+}
+
+/* Probe the total size of a URL with a 1-byte ranged GET (hosts that refuse
+   HEAD still answer this). Returns 0 when the size cannot be determined. */
+static long long dl_probe_total(const char* url) {
+    CURL* c = curl_new();
+    if (!c) return 0;
+    curl_common(c, 20);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    probe_t p;
+    memset(&p, 0, sizeof p);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, probe_header_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &p);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, probe_discard_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, NULL);
+    curl_easy_setopt(c, CURLOPT_RANGE, "0-0");
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, NULL);
+    struct curl_slist* headers = NULL;
+    headers = curl_slist_append(headers, "Accept: */*");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    struct curl_slist* pin = doh_pin(url, &(int){0});
+    if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
+    CURLcode rc = curl_easy_perform(c);
+    if (pin) curl_slist_free_all(pin);
+    curl_slist_free_all(headers);
+    curl_dispose(c);
+    if (rc != CURLE_OK) return 0;
+    if (p.status != 206 && p.status != 200) return 0;
+    return p.total > 0 ? p.total : 0;
+}
+
+/* Download a disc archive / disc image / PSN package with resume: probes the
+   size, then uses the parallel range downloader (8 connections) when the host
+   supports Range and the file is large enough; falls back to the classic
+   single-stream downloader otherwise. This is what makes the mirror downloads
+   (CHD Station, romsfun, romspedia) and PSN Classic packages several times
+   faster - they used to be a single TCP stream. */
+static int download_disc_to_part(job_t* j, const char* url, const char* part, const char* referer,
+                                 int max_attempts, char* err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    int use_seg = (referer == NULL || referer[0] == 0);
+    long long total = 0;
+    if (use_seg) {
+        total = dl_probe_total(url);
+        if (total < DL_SEG_MIN_FILE) total = 0; /* small / unknown: single stream */
+    }
+    if (!total) return download_single_stream(j, url, part, 0, 0, referer, err, errcap, max_attempts);
+
+    char state_path[900];
+    snprintf(state_path, sizeof state_path, "%s.segs", part);
+    if (max_attempts < 1) max_attempts = 1;
+    int attempt = 0;
+    while (attempt < max_attempts) {
+        if (j->cancel) { unlink(part); unlink(state_path); snprintf(err, errcap, "cancelled"); return -1; }
+        if (j->paused) {
+            job_wait_if_paused(j);
+            if (j->cancel) { unlink(part); unlink(state_path); snprintf(err, errcap, "cancelled"); return -1; }
+            continue;
+        }
+        struct stat st;
+        long long file_sz = (stat(part, &st) == 0) ? (long long)st.st_size : -1;
+        long long have = 0;
+        long long st_have = 0;
+        seg_range_t tmpsegs[DL_SEGS];
+        int ntmp = 0;
+        if (seg_state_read(state_path, total, &st_have, tmpsegs, &ntmp) == 0 && file_sz == total) {
+            /* resume the saved segment state */
+        } else {
+            unlink(state_path);
+            have = file_sz > 0 ? file_sz : 0;
+            if (have > total) { unlink(part); have = 0; }
+            if (have == total) {
+                j->got = j->agg_done + have;
+                j->total = j->agg_done + have;
+                return 0;
+            }
+        }
+        int rc = download_segmented_once(j, url, part, total, have, state_path, 0, -1, 0, 0, err, errcap);
+        if (rc == 0) {
+            unlink(state_path);
+            j->got = j->agg_done + total;
+            j->total = j->agg_done + total;
+            return 0;
+        }
+        if (rc == -3) continue; /* paused / cancelled: handled at the top */
+        if (rc == -2) {
+            slog("job %d: parallel ranges unavailable - falling back to a single connection", j->id);
+            unlink(state_path);
+            unlink(part);
+            return download_single_stream(j, url, part, total, 0, referer, err, errcap, max_attempts);
+        }
+        if (j->cancel) { unlink(part); unlink(state_path); snprintf(err, errcap, "cancelled"); return -1; }
+        slog("job %d: parallel download attempt %d failed: %s", j->id, attempt + 1, err);
+        attempt++;
+        if (attempt < max_attempts) usleep(attempt == 1 ? 2000000 : attempt == 2 ? 4000000 : 7000000);
+    }
+    unlink(state_path);
+    unlink(part);
+    if (!err[0]) snprintf(err, errcap, "download failed");
+    return -1;
 }
 
 /* ---- split packages (hfs_manifest XML) --------------------------------------
@@ -2218,7 +2440,7 @@ static int download_manifest_pkg(job_t* j, const char* manifest_url, const char*
                     char tmpp[1024];
                     snprintf(tmpp, sizeof tmpp, "%s.p%d.tmp", part, i);
                     unlink(tmpp);
-                    prc = download_single_stream(j, pieces[i].url, tmpp, pieces[i].size, 0, NULL, perr, sizeof perr);
+                    prc = download_single_stream(j, pieces[i].url, tmpp, pieces[i].size, 0, NULL, perr, sizeof perr, 8);
                     if (prc == 0) prc = manifest_copy_piece(tmpp, part, off, perr, sizeof perr);
                     if (prc == 0) unlink(tmpp);
                 }
@@ -2266,7 +2488,7 @@ static int download_manifest_pkg(job_t* j, const char* manifest_url, const char*
    Returns 0 when the complete file is at part_path. */
 static int download_pkg_to_part(job_t* j, const char* url, const char* part, long long expected, char* err, size_t errcap) {
     if (is_manifest_url(url)) return download_manifest_pkg(j, url, part, expected, err, errcap);
-    if (expected < DL_SEG_MIN_FILE) return download_single_stream(j, url, part, expected, 1, NULL, err, errcap);
+    if (expected < DL_SEG_MIN_FILE) return download_single_stream(j, url, part, expected, 1, NULL, err, errcap, 8);
     char state_path[900];
     snprintf(state_path, sizeof state_path, "%s.segs", part);
     int attempt = 0;
@@ -2338,7 +2560,7 @@ static int download_pkg_to_part(job_t* j, const char* url, const char* part, lon
             slog("job %d: parallel ranges unavailable - falling back to a single connection", j->id);
             unlink(state_path);
             unlink(part);
-            return download_single_stream(j, url, part, expected, 1, NULL, err, errcap);
+            return download_single_stream(j, url, part, expected, 1, NULL, err, errcap, 8);
         }
         if (rc == -3) continue; /* paused/cancelled: handled at the top of the loop */
         if (j->cancel) {
@@ -2738,6 +2960,102 @@ static int disc_find_image(const char* base, char* out, size_t cap) {
     return 1;
 }
 
+/* romsfun.com mints a signed download link from a ticket:
+     1. POST admin-ajax.php  action=k_get_download  (Referer: the /download/ page)
+        -> {"success":true,"data":{"ticket":"...","wait":7}}
+     2. wait `wait` seconds (the server refuses a ticket used early)
+     3. POST admin-ajax.php  action=k_get_download&ticket=...
+        -> {"success":true,"data":{"html":"...href=\"https://sto.romsfast.com/PS2-Redump/Name.zip?e=..&s=..\"..."}}
+   The signed URL is good for 24 h, so it is resolved fresh for every job. */
+static int romsfun_resolve(job_t* j, char* out, size_t cap, char* err, size_t errcap) {
+    out[0] = 0;
+    const char* ajax = "https://romsfun.com/wp-admin/admin-ajax.php";
+    char page[900];
+    snprintf(page, sizeof page, "https://romsfun.com/download/%s-%lld/%d", j->rs, j->rs_gid, j->rs_n);
+    membuf_t m;
+    long st = 0;
+    membuf_init(&m, 65536);
+    if (http_post_mem(ajax, page, "action=k_get_download", &m, &st, 25) != 0 || !m.data) {
+        snprintf(err, errcap, "romsfun ticket request failed (HTTP %ld)", st);
+        membuf_free(&m);
+        return -1;
+    }
+    char ticket[200] = "";
+    int wait = 7;
+    {
+        cJSON* root = cJSON_Parse(m.data);
+        cJSON* data = root ? cJSON_GetObjectItem(root, "data") : NULL;
+        cJSON* jt = data ? cJSON_GetObjectItem(data, "ticket") : NULL;
+        if (cJSON_IsString(jt) && jt->valuestring) snprintf(ticket, sizeof ticket, "%s", jt->valuestring);
+        cJSON* jw = data ? cJSON_GetObjectItem(data, "wait") : NULL;
+        if (cJSON_IsNumber(jw) && jw->valueint > 0) wait = jw->valueint;
+        if (root) cJSON_Delete(root);
+    }
+    if (!ticket[0]) {
+        snprintf(err, errcap, "romsfun did not issue a download ticket");
+        membuf_free(&m);
+        return -1;
+    }
+    if (wait > 30) wait = 30;
+    free(m.data);
+    membuf_init(&m, 128 * 1024);
+    job_sleep_ms(j, (long long)wait * 1000 + 300);
+    if (j->cancel) { snprintf(err, errcap, "cancelled"); membuf_free(&m); return -1; }
+    char tenc[420], body[520];
+    url_encode(ticket, tenc, sizeof tenc);
+    snprintf(body, sizeof body, "action=k_get_download&ticket=%s", tenc);
+    int ok = 0;
+    for (int tries = 0; tries < 3 && !ok; tries++) {
+        /* a "too_early" answer is retried after 3 s, so the wait can stay tight */
+        if (http_post_mem(ajax, page, body, &m, &st, 25) != 0 || !m.data) break;
+        cJSON* root = cJSON_Parse(m.data);
+        cJSON* data = root ? cJSON_GetObjectItem(root, "data") : NULL;
+        cJSON* jh = data ? cJSON_GetObjectItem(data, "html") : NULL;
+        int too_early = 0;
+        if (cJSON_IsString(jh) && jh->valuestring) {
+            const char* h = strstr(jh->valuestring, "href=\"");
+            if (h) {
+                h += 6;
+                const char* e = strchr(h, '"');
+                if (e && e > h) {
+                    size_t n = (size_t)(e - h);
+                    if (n >= cap) n = cap - 1;
+                    memcpy(out, h, n);
+                    out[n] = 0;
+                    ok = 1;
+                }
+            }
+        } else if (data) {
+            cJSON* code = cJSON_GetObjectItem(data, "code");
+            if (cJSON_IsString(code) && code->valuestring && !strcmp(code->valuestring, "too_early")) too_early = 1;
+        }
+        if (root) cJSON_Delete(root);
+        if (!ok) {
+            if (!too_early) break;
+            job_sleep_ms(j, 3000);
+            if (j->cancel) break;
+        }
+    }
+    if (ok) {
+        /* the html carries & as &#038; */
+        char fixed[900];
+        size_t o = 0;
+        for (const char* p = out; *p && o + 6 < sizeof fixed;) {
+            if (!strncmp(p, "&#038;", 6)) { fixed[o++] = '&'; p += 6; }
+            else if (!strncmp(p, "&amp;", 5)) { fixed[o++] = '&'; p += 5; }
+            else fixed[o++] = *p++;
+        }
+        fixed[o] = 0;
+        snprintf(out, cap, "%s", fixed);
+    } else if (!j->cancel) {
+        snprintf(err, errcap, "romsfun did not return a download link");
+    } else {
+        snprintf(err, errcap, "cancelled");
+    }
+    membuf_free(&m);
+    return ok ? 0 : -1;
+}
+
 static void job_thread_disc(job_t* j, int root) {
     char err[300] = {0};
     char games_dir[600], staging[700], part[700], dlurl[900], referer[800] = "";
@@ -2761,34 +3079,106 @@ static void job_thread_disc(job_t* j, int root) {
     j->got = 0;
     j->total = j->size;
 
-    job_set(j, JS_DOWNLOADING, "Resolving download link...");
     int dlres = -1;
-    for (int cycle = 0; cycle <= 2; cycle++) {
-        if (cycle > 0) {
-            /* Fresh visit = fresh token (vimm's token is tied to the vault page)
-               and another chance for the host's rate limit to clear. */
-            slog("job %d: disc link rate limited - re-resolving the source link and retrying (%d/2)", j->id, cycle);
-            job_set(j, JS_DOWNLOADING, "Retrying download...");
-            job_sleep_ms(j, cycle == 1 ? 20000 : 45000);
-            if (j->cancel) { unlink(part); job_fail(j, "cancelled"); j->thread_running = 0; return; }
+    int src_image = 0; /* the file that landed is already a disc image (.chd / .iso / ...) */
+    char via[24] = "";
+    char mierr[200] = "";
+
+    /* 1. the catalogue's mirror, when the variant has one. vimm's PS2 file host
+       (dl2.vimm.net) answers HTTP 500 to every request, so its games rely on the
+       mirror (romsfun / CHD Station / romspedia) and fall back to vimm after. */
+    if (j->rs_gid > 0) {
+        job_set(j, JS_DOWNLOADING, "Resolving romsfun link...");
+        if (romsfun_resolve(j, dlurl, sizeof dlurl, err, sizeof err) == 0) {
+            slog("job %d: disc %s mirror romsfun %s-%lld/%d -> %.150s", j->id, j->tid, j->rs, j->rs_gid, j->rs_n, dlurl);
+            job_set(j, JS_DOWNLOADING, "Downloading archive...");
+            dlres = download_disc_to_part(j, dlurl, part, NULL, 3, err, sizeof err);
+            if (dlres == 0) snprintf(via, sizeof via, "romsfun");
+            else if (!j->cancel) slog("job %d: romsfun mirror failed (%s)", j->id, err);
+        } else if (!j->cancel) {
+            slog("job %d: romsfun resolve failed (%s)", j->id, err);
         }
-        if (disc_resolve_url(j, dlurl, sizeof dlurl, referer, sizeof referer, err, sizeof err) != 0) {
-            dlres = -1;
-            break;
+        if (dlres != 0 && err[0]) snprintf(mierr, sizeof mierr, "%s", err);
+    } else if (j->mu[0]) {
+        if (ends_ci(j->mu, ".chd") || ends_ci(j->mu, ".iso") || ends_ci(j->mu, ".bin") || ends_ci(j->mu, ".img") ||
+            ends_ci(j->mu, ".cso") || ends_ci(j->mu, ".zso"))
+            src_image = 1;
+        slog("job %d: disc %s mirror %.20s -> %.150s", j->id, j->tid, j->mn, j->mu);
+        job_set(j, JS_DOWNLOADING, src_image ? "Downloading disc image..." : "Downloading archive...");
+        dlres = download_disc_to_part(j, j->mu, part, NULL, 3, err, sizeof err);
+        if (dlres == 0) snprintf(via, sizeof via, "%.20s", j->mn[0] ? j->mn : "mirror");
+        else if (!j->cancel) slog("job %d: mirror %.20s failed (%s)", j->id, j->mn, err);
+        if (dlres != 0 && err[0]) snprintf(mierr, sizeof mierr, "%s", err);
+    }
+    if (j->cancel) { unlink(part); job_fail(j, "cancelled"); j->thread_running = 0; return; }
+
+    /* 2. the catalogue's own source (vimm vault page + dl2 file host, a direct
+       URL, or a PSN Classic package). Two tries only: a host that answers 500
+       will not change its mind in the next second, and the job should not sit
+       at 0% for a minute before saying so. */
+    if (dlres != 0) {
+        job_set(j, JS_DOWNLOADING, "Resolving download link...");
+        if (disc_resolve_url(j, dlurl, sizeof dlurl, referer, sizeof referer, err, sizeof err) == 0) {
+            slog("job %d: disc %s (%s) fn=%s -> %.150s", j->id, j->tid, j->rx, j->fn, dlurl);
+            job_set(j, JS_DOWNLOADING, "Downloading archive...");
+            if (referer[0])
+                dlres = download_single_stream(j, dlurl, part, 0, 0, referer, err, sizeof err, 2);
+            else
+                dlres = download_disc_to_part(j, dlurl, part, NULL, 2, err, sizeof err);
+            if (dlres == 0) snprintf(via, sizeof via, "%.20s", j->rx);
         }
-        slog("job %d: disc %s (%s) fn=%s -> %.150s", j->id, j->tid, j->rx, j->fn, dlurl);
-        job_set(j, JS_DOWNLOADING, "Downloading archive...");
-        dlres = download_single_stream(j, dlurl, part, 0, 0, referer, err, sizeof err);
-        if (dlres == 0) break;
-        if (j->cancel || !strstr(err, "HTTP 429")) break;
     }
     if (dlres != 0) {
         unlink(part);
-        job_fail(j, err[0] ? err : "download failed");
+        char msg[300];
+        if (mierr[0] && err[0]) snprintf(msg, sizeof msg, "mirror failed (%s); %s: %s", mierr, j->rx, err);
+        else snprintf(msg, sizeof msg, "%s", err[0] ? err : "download failed");
+        job_fail(j, msg);
         j->thread_running = 0;
         return;
     }
     if (j->cancel) { unlink(part); job_fail(j, "cancelled"); j->thread_running = 0; return; }
+
+    if (src_image) {
+        /* the mirror served the disc image itself (CHD Station .chd): move it
+           straight into the games folder, nothing to unpack */
+        char target[900];
+        const char* e = strrchr(j->mu, '.');
+        char ext[12] = ".chd";
+        if (e && strlen(e) < sizeof ext) {
+            size_t k = 0;
+            for (; e[k] && k + 1 < sizeof ext; k++) ext[k] = (char)tolower((unsigned char)e[k]);
+            ext[k] = 0;
+        }
+        job_set(j, JS_EXTRACT, "Installing disc image into PS5SX2 games folder...");
+        snprintf(target, sizeof target, "%s/%s%s", games_dir, j->fn, ext);
+        update_rm_rf(target);
+        if (move_part_into_games(part, games_dir, target, err, sizeof err) != 0) {
+            unlink(part);
+            job_fail(j, err);
+            j->thread_running = 0;
+            return;
+        }
+        {
+            struct stat pst;
+            if (stat(target, &pst) == 0) j->got = (long long)pst.st_size;
+        }
+        gscan_invalidate_all();
+        invalidate_counts();
+        pthread_mutex_lock(&g_jobs_lock);
+        j->state = JS_DONE;
+        snprintf(j->message, sizeof j->message, "In PS5SX2 games folder - open PS5SX2 to play");
+        j->error[0] = 0;
+        j->ended_ms = now_ms();
+        pthread_mutex_unlock(&g_jobs_lock);
+        {
+            long long elapsed = now_ms() - j->started_ms;
+            slog("job %d: disc done: %s (%s) -> %s (%lld bytes, %.2f MB/s avg)", j->id, j->tid, via, target, j->got,
+                 elapsed > 0 ? ((double)j->got / 1048576.0) / ((double)elapsed / 1000.0) : 0.0);
+        }
+        j->thread_running = 0;
+        return;
+    }
 
     if (!strcmp(j->rx, "psn")) {
         /* PS2 Classic .pkg from the PlayStation Store CDN: decrypt the
@@ -2877,7 +3267,7 @@ static void job_thread_disc(job_t* j, int root) {
     pthread_mutex_unlock(&g_jobs_lock);
     {
         long long elapsed = now_ms() - j->started_ms;
-        slog("job %d: disc done: %s (%s) -> %s (%lld bytes, %.2f MB/s avg)", j->id, j->tid, j->rx, target, j->got,
+        slog("job %d: disc done: %s (%s) -> %s (%lld bytes, %.2f MB/s avg)", j->id, j->tid, via[0] ? via : j->rx, target, j->got,
              elapsed > 0 ? ((double)j->got / 1048576.0) / ((double)elapsed / 1000.0) : 0.0);
     }
     j->thread_running = 0;
@@ -3186,6 +3576,11 @@ static int create_download_job(int uid, int root, char* err, size_t errcap) {
     snprintf(slot->fn, sizeof slot->fn, "%s", copy.fn);
     slot->mid = copy.mid;
     snprintf(slot->klic, sizeof slot->klic, "%s", copy.klic);
+    snprintf(slot->mu, sizeof slot->mu, "%s", copy.mu);
+    snprintf(slot->mn, sizeof slot->mn, "%s", copy.mn);
+    snprintf(slot->rs, sizeof slot->rs, "%s", copy.rs);
+    slot->rs_gid = copy.rs_gid;
+    slot->rs_n = copy.rs_n;
     slot->ndlc = nd;
     slot->dlc = dlcopy;
     slot->state = JS_QUEUED;

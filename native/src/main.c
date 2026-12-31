@@ -51,7 +51,10 @@ int main(void) {
     g_brand_tex = ui_img_load(brand_ps2_png, brand_ps2_png_len, &g_brand_w, &g_brand_h);
     logmsg("brand mark: %s (%dx%d)", g_brand_tex ? "loaded" : "missing", g_brand_w, g_brand_h);
     if (audio_init() != 0) logmsg("audio: disabled (%s)", SDL_GetError());
-    else logmsg("audio: soundtrack playing");
+    else {
+        audio_set_muted(app.music_muted);
+        logmsg("audio: soundtrack %s", app.music_muted ? "muted (R3 to unmute)" : "playing");
+    }
     pad_open();
     logmsg("entering main loop");
 
@@ -68,10 +71,11 @@ int main(void) {
         for (int b = 0; b < 16; b++) g_hits[b] = 0;
         pump_events();
         input_update(now);
+        if (!app.ime_open && !app.search_open) handle_global_input();
 
         drain_slot(&g_job);
         drain_slot(&g_status_job);
-        drain_slot(&g_cover_job);
+        for (int ci = 0; ci < COVER_SLOTS; ci++) drain_slot(&g_cover_jobs[ci]);
         drain_slot(&g_jobs_job);
         drain_slot(&g_inst_job);
         drain_slot(&g_diag_job);
@@ -225,7 +229,7 @@ int main(void) {
             app.upd_apply_retries++;
             app.upd_apply_sent = 0;
             app.upd_apply_last = 0;
-            logmsg("update: updater did not restart the app - sending it again (%d/2)", app.upd_apply_retries);
+            logmsg("update: the app is still open - sending the updater again (%d/2)", app.upd_apply_retries);
             request_apply_update();
         }
 

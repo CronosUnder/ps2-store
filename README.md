@@ -16,18 +16,19 @@ next start.
 
 ## Features
 
-- PS2 game catalogue with cover art and search (Triangle)
+- PS2 game catalogue with cover art and search (Triangle) — a dense 8 x 3 poster wall (24 games per screen) with a cached background and 4 parallel cover fetchers
 - Genre categories (Action, Adventure, Shooter, RPG, Strategy, Puzzle, Platform, Racing, Sports, Simulator, Arcade, Music, Casual), stepped with L2 / R2
 - Top bar tabs (STORE, IN PS5SX2, DOWNLOADS), switched with L1 / R1
+- Original lo-fi soundtrack with a `MUSIC ON / MUSIC OFF` pill (top right); **R3** toggles it and the state is saved
 - One card per game, all regional and multi-disc versions inside (US / EU / JP / Asia / Korea / Australia + Disc 1..N)
 - Disc-image titles from third-party hosts (vimm.net PS2 Vault, romspedia): the archive (7z / zip / rar) downloads, extracts safely into the PS5SX2 games folder as an `.iso` / `.bin` / `.img` / `.chd` / `.cso` / `.zso`, and the archive is deleted afterwards (unsafe paths inside an archive are refused)
 - PlayStation Store PS2 Classics (PS3-Pro/PSN-Content database, 298 titles): the official `.pkg` + RAP key downloads from the PlayStation CDN and the console service decrypts the disc image out of it (`.iso` for DVD titles, raw-CD `.bin` for CD titles); the package is deleted afterwards. These join the matching vimm title as an extra "PSN" version (63 titles exist only as PSN Classics)
 - Download destination picker: press X to choose the PS5 internal drive (`/data/PCSX2/games`) or external storage mounted at `/mnt/ext1` (`/mnt/ext1/PCSX2/games`), plus a custom folder
 - Download queue with pause / resume
 - In PS5SX2 tab in the top bar where games can be removed from the emulator's games folder with Square
-- Built-in self-update from GitHub releases
+- Parallel downloads: disc mirrors, direct sources and PSN Classics use an 8-connection ranged downloader (with resume and single-stream fallback)
+- Built-in self-update from GitHub releases: the prompt downloads + stages the release, the updater swaps the package and shows a PS5 notification; open the app again to run the new version
 - Automatic diagnostic reports from every console (app + service + updater logs)
-- Original soundtrack
 
 ## Install
 

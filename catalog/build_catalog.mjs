@@ -38,6 +38,11 @@ const vimm = readJson(path.join(SOURCES, 'vimm-ps2.json'), []);
 const romspedia = readJson(path.join(SOURCES, 'romspedia-ps2.json'), []);
 const psnclassics = readJson(path.join(SOURCES, 'psnclassics-ps2.json'), []);
 const dlpsgame = readJson(path.join(SOURCES, 'dlpsgame-ps2.json'), []);
+// download mirrors (vimm's own PS2 file host dl2.vimm.net answers HTTP 500):
+//   chdstation  lossless .chd per serial  -> variant "mu" (direct URL), "mn"
+//   romsfun     Redump zips per Redump name -> variant "rs" ("slug/gid/n")
+const chdstation = readJson(path.join(SOURCES, 'chdstation-ps2.json'), []);
+const romsfun = readJson(path.join(SOURCES, 'romsfun-ps2.json'), {});
 const fkweb = readJson(path.join(SRC, 'fkweb-ps2.json'), []);
 const opl = readJson(path.join(SRC, 'opl-cfg.json'), {});
 const playnite = readJson(path.join(SRC, 'playnite-ps2.json'), []);
@@ -315,6 +320,52 @@ function safeFn(s) {
 
 const DISC_IN_NAME = /\((?:disc|disk)\s*(\d+)\)/i;
 
+// ---- download mirrors -----------------------------------------------------------------
+const normNameKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+const chdBySerial = new Map();
+for (const c of Array.isArray(chdstation) ? chdstation : []) {
+  if (c && c.serial && c.chd && !chdBySerial.has(String(c.serial).toUpperCase())) chdBySerial.set(String(c.serial).toUpperCase(), c);
+}
+// canonicalKey() needs the title-normalisation tables declared further down, so
+// the romspedia index is built on first use (by then the module is initialised)
+let romspediaByKey = null;
+function romspediaIndex() {
+  if (romspediaByKey) return romspediaByKey;
+  romspediaByKey = new Map(); // canonicalKey -> [titles with a resolved direct link]
+  for (const r of romspedia) {
+    if (!r || !r.dl || !r.dl.url) continue;
+    const k = canonicalKey(r.title);
+    if (!k) continue;
+    if (!romspediaByKey.has(k)) romspediaByKey.set(k, []);
+    romspediaByKey.get(k).push(r);
+  }
+  return romspediaByKey;
+}
+function romspediaFor(key, region) {
+  const list = romspediaIndex().get(key);
+  if (!list || !list.length) return null;
+  const want = String(region || '').split(' ')[0];
+  for (const r of list) {
+    const reg = regionCode([], `${r.title} ${r.dl.name || ''}`);
+    if (reg && reg === want) return r;
+  }
+  return regionCode([], `${list[0].title} ${list[0].dl.name || ''}`) === want ? list[0] : null;
+}
+// mirror preference: CHD Station (serial match, smaller lossless CHD) -> romsfun
+// (Redump name match) -> romspedia (direct zip link, when the region fits)
+function mirrorFor(name, serials, key, region) {
+  for (const sn of serials) {
+    const c = chdBySerial.get(sn);
+    if (c) return { mu: c.chd, mn: 'chd' };
+  }
+  const rk = normNameKey(String(name).replace(/\.(?:iso|bin|img|chd|cso|zso)$/i, ''));
+  const rs = romsfun[rk];
+  if (rs && rs.slug && rs.gid && rs.n) return { rs: `${rs.slug}/${rs.gid}/${rs.n}`, mn: 'romsfun' };
+  const rp = romspediaFor(key, region);
+  if (rp) return { mu: rp.dl.url, mn: 'romspedia' };
+  return null;
+}
+
 const stats = { vimmEntries: 0, vimmMedia: 0, skippedNonGame: 0, skippedNoName: 0, skippedNonGameTitle: 0, byRx: {}, covers: 0, noCover: 0, genres: {}, noGenre: 0 };
 
 const flat = []; // every kept variant { entry, media }
@@ -420,6 +471,7 @@ for (const f of flat) {
     _name: f.good,
     _ver: f.m.version || '',
     _mid: Number(f.m.mediaId) || 0,
+    _mirror: mirrorFor(f.good, f.serials, key, f.region),
   };
   if (cu) v.cu = cu;
   let g = groups.get(key);
@@ -552,6 +604,11 @@ for (const g of groups.values()) {
       if (v._ver) o.ver = v._ver;
       if (v._mid) o.mid = v._mid;
       if (v._kl) o.kl = v._kl;
+      if (v._mirror) {
+        if (v._mirror.mu) o.mu = v._mirror.mu;
+        if (v._mirror.rs) o.rs = v._mirror.rs;
+        if (v._mirror.mn) o.mn = v._mirror.mn;
+      }
       return o;
     }),
   };
@@ -585,6 +642,16 @@ if (dlpsgame.length) {
 
 stats.titles = out.length;
 stats.variants = out.reduce((a, e) => a + e.v.length, 0);
+stats.mirrorChd = stats.mirrorRomsfun = stats.mirrorRomspedia = stats.noMirror = 0;
+for (const e of out) {
+  for (const v of e.v) {
+    if (v.rx !== 'vimm') continue;
+    if (v.mu && v.mn === 'chd') stats.mirrorChd++;
+    else if (v.rs) stats.mirrorRomsfun++;
+    else if (v.mu) stats.mirrorRomspedia++;
+    else stats.noMirror++;
+  }
+}
 stats.romspediaAdded = romsAdded;
 stats.psnClassicsAdded = psnAdded;
 stats.maxVarsInGroup = maxVars;

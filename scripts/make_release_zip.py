@@ -84,7 +84,9 @@ Update
   The store updates itself: when a newer GitHub release is published on
   DoctorXGR/ps2-store it shows a Software Update prompt (X = download &
   install, O = later), downloads the release zip, stages it and swaps the
-  package in place, then relaunches the title.
+  package in place. When the update is installed the app closes and a PS5
+  notification tells you it is done - open ActionSTORE PS2 again to start
+  the new version. The updater does not relaunch the app by itself.
   Manual update: copy the PPSA99421 folder over /data/homebrew/PPSA99421
   and restart the tile.
 

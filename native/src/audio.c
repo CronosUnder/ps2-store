@@ -3,9 +3,12 @@
 // Everything here is synthesised from scratch in the audio callback: a mellow
 // 82 BPM lo-fi hip-hop loop in F major (Fmaj7 - Em7 - Dm7 - Cmaj7) with
 // swung 16ths, warm Rhodes-style electric piano chords, a soft sine bass, a
-// dusty boom-bap kick / brushed snare / quiet hats, vinyl crackle, a sparse
-// pentatonic bell melody through a dotted-8th ping-pong delay and a slow
-// sine pad. Heavy master low-pass, gentle saturation, low peak level.
+// dusty boom-bap kick / brushed snare / crisp hats, a sparse pentatonic bell
+// melody through a dotted-8th ping-pong delay and a slow sine pad. Gentle
+// saturation, low peak level.
+// Note (v0.3.0): the old vinyl hiss + tick layer read as constant static on
+// the console speakers, and the 9 kHz master low-pass made the track sound
+// muffled - both are gone; the master is open up to ~16 kHz now.
 // Made to sit in the background for hours without fatigue. No samples, no
 // external files, nothing copyrighted.
 #include "audio.h"
@@ -30,10 +33,9 @@ typedef struct {
     double sr;
     uint64_t frame;
     uint32_t rng;
-    float lp_l, lp_r;      /* master low-pass (warm top end) */
+    float lp_l, lp_r;      /* master low-pass (soft top end) */
     float hat_lp;          /* one-pole low-pass used to build the hat high-pass */
     float snare_lp;        /* noise body low-pass for the snare */
-    float hiss_lp;         /* vinyl hiss low-pass */
     float* dl;             /* ping-pong delay lines */
     float* dr;
     int dlen, dpos;
@@ -94,11 +96,11 @@ static inline double ep_tone(double x) {
     return s + 0.16 * s * cos(x);
 }
 
-/* brighter Rhodes voice for the comping chords (more 2nd harmonic so the
-   harmony reads clearly over the bass) */
+/* brighter Rhodes voice for the comping chords (more harmonics so the
+   harmony reads clearly over the bass and does not sound muffled) */
 static inline double ep_chord(double x) {
     double s = sin(x);
-    return s + 0.30 * s * cos(x) + 0.06 * sin(3.0 * x);
+    return s + 0.30 * s * cos(x) + 0.06 * sin(3.0 * x) + 0.035 * sin(4.0 * x);
 }
 
 static int music_init(music_t* m, double sr) {
@@ -125,10 +127,9 @@ static void music_render(music_t* m, int16_t* out, int frames) {
     const double sr = m->sr;
     const double beat = 60.0 / SONG_BPM;
     const double bar = beat * 4.0;
-    const double lp_a = 1.0 - exp(-TWO_PI * 9000.0 / sr);   /* warm master low-pass */
-    const double hat_a = 1.0 - exp(-TWO_PI * 5200.0 / sr);  /* hat high-pass split */
+    const double lp_a = 1.0 - exp(-TWO_PI * 16500.0 / sr);  /* master low-pass: open, not muffled */
+    const double hat_a = 1.0 - exp(-TWO_PI * 6000.0 / sr);  /* hat high-pass split */
     const double san_a = 1.0 - exp(-TWO_PI * 1400.0 / sr);  /* snare noise body */
-    const double hiss_a = 1.0 - exp(-TWO_PI * 1100.0 / sr); /* vinyl hiss body */
     const int dlen = m->dlen > 0 ? m->dlen : 1;
 
     for (int i = 0; i < frames; i++) {
@@ -260,7 +261,7 @@ static void music_render(music_t* m, int16_t* out, int frames) {
                 double vib = 1.0 + 0.0022 * sin(TWO_PI * 4.6 * t);
                 double x = TWO_PI * f * t8 * vib;
                 double s = sin(x);
-                double w = (s + 0.28 * sin(2.0 * x) + 0.08 * sin(3.0 * x)) * aenv * denv;
+                double w = (s + 0.30 * sin(2.0 * x) + 0.12 * sin(3.0 * x) + 0.05 * sin(4.0 * x)) * aenv * denv;
                 double v = w * 0.150;
                 pad_l += v * 0.55;
                 pad_r += v * 0.55;
@@ -304,14 +305,14 @@ static void music_render(music_t* m, int16_t* out, int frames) {
                 if (eight && ts16 < 0.14) {
                     m->hat_lp += (float)hat_a * (noise - m->hat_lp);
                     double hp = (double)(noise - m->hat_lp);
-                    double accent = (sib == 2) ? 0.085 : 0.058;
+                    double accent = (sib == 2) ? 0.105 : 0.072;
                     double h = hp * exp(-ts16 * 62.0) * accent;
                     dr_l += h * 0.82;
                     dr_r += h;
                 } else if (ghost && song_bar >= 4 && ts16 < 0.07) {
                     m->hat_lp += (float)hat_a * (noise - m->hat_lp);
                     double hp = (double)(noise - m->hat_lp);
-                    double h = hp * exp(-ts16 * 110.0) * 0.030;
+                    double h = hp * exp(-ts16 * 110.0) * 0.038;
                     dr_l += h;
                     dr_r += h * 0.8;
                 }
@@ -319,22 +320,16 @@ static void music_render(music_t* m, int16_t* out, int frames) {
                 if (sib == 2 && beat_i == 3 && odd_bar && ts16 < 0.3) {
                     m->hat_lp += (float)hat_a * (noise - m->hat_lp);
                     double hp = (double)(noise - m->hat_lp);
-                    double h = hp * exp(-ts16 * 11.0) * 0.048;
+                    double h = hp * exp(-ts16 * 11.0) * 0.060;
                     dr_l += h * 0.7;
                     dr_r += h;
                 }
             }
         }
 
-        /* ---- vinyl crackle + hiss ------------------------------------------- */
-        double crackle;
-        {
-            m->hiss_lp += (float)hiss_a * (noise - m->hiss_lp);
-            double tick = 0.0;
-            if (noise > 0.9985f) tick = 0.07;
-            else if (noise < -0.9985f) tick = -0.07;
-            crackle = (double)m->hiss_lp * 0.020 + tick;
-        }
+        /* ---- (v0.3.0) no vinyl hiss / crackle layer: it was heard as constant
+           static on the console speakers. The noise generator is now only used
+           for the drums (snare brush + hats). --------------------------------- */
 
         /* ---- dotted-8th ping-pong delay on the melody send ------------------ */
         float el = m->dl[m->dpos];
@@ -345,8 +340,8 @@ static void music_render(music_t* m, int16_t* out, int frames) {
         double echo_l = el * 0.30;
         double echo_r = er * 0.30;
 
-        double l = ep_l + pad_l + bass + dr_l + crackle + echo_l;
-        double r = ep_r + pad_r + bass + dr_r + crackle + echo_r;
+        double l = ep_l + pad_l + bass + dr_l + echo_l;
+        double r = ep_r + pad_r + bass + dr_r + echo_r;
 
         /* warm master low-pass (one-pole on each side) */
         m->lp_l += (float)lp_a * ((float)l - m->lp_l);
@@ -380,13 +375,18 @@ static void music_render(music_t* m, int16_t* out, int frames) {
 
 #ifndef AUDIO_TEST
 static SDL_AudioDeviceID g_dev;
+static volatile int g_muted;
 
 static void SDLCALL audio_callback(void* ud, Uint8* stream, int len) {
     (void)ud;
     int frames = len / (int)(sizeof(int16_t) * 2);
-    if (frames > 0 && g_music_ready) music_render(&g_m, (int16_t*)stream, frames);
+    if (frames > 0 && g_music_ready && !g_muted) music_render(&g_m, (int16_t*)stream, frames);
     else if (len > 0) memset(stream, 0, (size_t)len);
 }
+
+int audio_muted(void) { return g_muted; }
+void audio_set_muted(int m) { g_muted = m ? 1 : 0; }
+void audio_toggle(void) { g_muted = !g_muted; }
 
 int audio_init(void) {
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {

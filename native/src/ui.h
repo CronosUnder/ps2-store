@@ -47,8 +47,18 @@ void ui_text_right_clip(int style, int xr, int y, int maxw, const char* text, ui
 int  ui_text_wrap(int style, int x, int y, int maxw, int maxlines, const char* text, uint32_t argb);
 int  ui_text_wrap_h(int style, int maxw, int maxlines, const char* text);
 
+/* cached static background (gradient + orbs), composed once so the software
+   renderer does not blend millions of pixels every frame */
+void  ui_bg_draw(void);
+/* compose the ambient cover + veil behind the UI for a screen (key = cache key,
+   thumb_surf = small ABGR8888 SDL_Surface from ui_img_thumb) */
+void  ui_bg_set_ambient(int key, void* thumb_surf, int alpha, uint32_t veil_top, uint32_t veil_bottom);
+void  ui_bg_clear_ambient(void);
+
 /* images (called from the main thread only) */
 void* ui_img_load(const void* data, size_t len, int* w, int* h);
+/* small ABGR8888 SDL_Surface thumbnail (maxw wide) for the ambient backdrop */
+void* ui_img_thumb(const void* data, size_t len, int maxw);
 void  ui_img_free(void* tex);
 void  ui_img_draw(void* tex, int x, int y, int w, int h);
 /* draws the image filling x,y,w,h (centre-cropped, keeps aspect ratio) */

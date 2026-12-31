@@ -17,8 +17,12 @@ static SDL_Renderer* g_ren;
 static TTF_Font* g_font[F_STYLES];
 static int g_ready;
 
-/* ---- text texture cache ---- */
-#define CACHE_N 768
+static void ui_bg_init(void);
+static void ui_bg_shutdown(void);
+
+/* ---- text texture cache (direct-mapped hash: O(1) lookup instead of a linear
+   scan over every entry on every text draw) ---- */
+#define CACHE_N 1024
 typedef struct {
     int style;
     uint32_t color;
@@ -27,9 +31,26 @@ typedef struct {
     int w, h;
 } tcache_t;
 static tcache_t g_cache[CACHE_N];
-static int g_cache_n;
+
+/* ---- text width cache (TTF_SizeUTF8 is expensive; ui_text_clip/ui_text_wrap
+   call it dozens of times per card per frame) ---- */
+#define WCACHE_N 2048
+typedef struct {
+    int style;
+    int w;
+    char text[240];
+} wcache_t;
+static wcache_t g_wcache[WCACHE_N];
 
 static uint32_t c_rgb(uint32_t c) { return c & 0xFFFFFF; }
+
+static uint32_t hash_str(uint32_t h, const char* s) {
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
 
 static TTF_Font* mkfont(const unsigned char* data, unsigned int len, int px) {
     SDL_RWops* rw = SDL_RWFromConstMem(data, (int)len);
@@ -95,16 +116,18 @@ int ui_init(void) {
     }
     IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG | IMG_INIT_WEBP);
     g_ready = 1;
+    ui_bg_init();
     logmsg("ui: ready");
     return 0;
 }
 
 void ui_shutdown(void) {
     if (g_ren) {
-        for (int i = 0; i < g_cache_n; i++)
+        for (int i = 0; i < CACHE_N; i++)
             if (g_cache[i].tex) SDL_DestroyTexture(g_cache[i].tex);
-        g_cache_n = 0;
+        memset(g_cache, 0, sizeof g_cache);
     }
+    ui_bg_shutdown();
     for (int i = 0; i < F_STYLES; i++)
         if (g_font[i]) TTF_CloseFont(g_font[i]);
     if (TTF_WasInit()) TTF_Quit();
@@ -378,15 +401,13 @@ static tcache_t* cache_get(int style, uint32_t argb, const char* text) {
     uint32_t color = 0xFF000000u | c_rgb(argb);
     char key[240];
     snprintf(key, sizeof key, "%.239s", text);
-    for (int i = 0; i < g_cache_n; i++) {
-        if (g_cache[i].style == style && g_cache[i].color == color && !strcmp(g_cache[i].text, key))
-            return &g_cache[i];
-    }
-    if (g_cache_n >= CACHE_N) {
-        for (int i = 0; i < g_cache_n; i++)
-            if (g_cache[i].tex) SDL_DestroyTexture(g_cache[i].tex);
-        g_cache_n = 0;
-    }
+    uint32_t h = 2166136261u;
+    h = hash_str(h, key);
+    h = (h ^ (uint32_t)style) * 16777619u;
+    h = (h ^ color) * 16777619u;
+    tcache_t* e = &g_cache[h & (CACHE_N - 1)];
+    if (e->tex && e->style == style && e->color == color && !strcmp(e->text, key)) return e;
+    if (e->tex) { SDL_DestroyTexture(e->tex); e->tex = NULL; }
     SDL_Color c;
     c.a = 255;
     c.r = (Uint8)((color >> 16) & 255);
@@ -395,16 +416,15 @@ static tcache_t* cache_get(int style, uint32_t argb, const char* text) {
     SDL_Surface* s = TTF_RenderUTF8_Blended(g_font[style], key, c);
     if (!s) return NULL;
     SDL_Texture* t = SDL_CreateTextureFromSurface(g_ren, s);
-    int w = s->w, h = s->h;
+    int w = s->w, hh = s->h;
     SDL_FreeSurface(s);
     if (!t) return NULL;
-    tcache_t* e = &g_cache[g_cache_n++];
     e->style = style;
     e->color = color;
     snprintf(e->text, sizeof e->text, "%s", key);
     e->tex = t;
     e->w = w;
-    e->h = h;
+    e->h = hh;
     return e;
 }
 
@@ -416,9 +436,23 @@ void ui_text(int style, int x, int y, const char* text, uint32_t argb) {
 }
 
 int ui_text_w(int style, const char* text) {
-    if (style < 0 || style >= F_STYLES || !g_font[style] || !text) return 0;
+    if (style < 0 || style >= F_STYLES || !g_font[style] || !text || !text[0]) return 0;
+    size_t len = strlen(text);
+    if (len >= 240) {
+        int w0 = 0, h0 = 0;
+        if (TTF_SizeUTF8(g_font[style], text, &w0, &h0) != 0) return 0;
+        return w0;
+    }
+    uint32_t hh = 2166136261u;
+    hh = hash_str(hh, text);
+    hh = (hh ^ (uint32_t)style) * 16777619u;
+    wcache_t* e = &g_wcache[hh & (WCACHE_N - 1)];
+    if (e->w >= 0 && e->style == style && !strcmp(e->text, text)) return e->w;
     int w = 0, h = 0;
     if (TTF_SizeUTF8(g_font[style], text, &w, &h) != 0) return 0;
+    e->style = style;
+    e->w = w;
+    snprintf(e->text, sizeof e->text, "%s", text);
     return w;
 }
 
@@ -573,6 +607,232 @@ int ui_text_wrap(int style, int x, int y, int maxw, int maxlines, const char* te
         if (last_line) break;
     }
     return lines * line_h;
+}
+
+/* ------------------------------------------------------------------ cached background
+   The old draw path rebuilt the full-screen gradients, the two soft orbs and
+   the ambient cover + veil with SDL_RenderFillRect every frame - on the
+   software renderer that is millions of alpha-blended pixels per frame and it
+   made the menus feel sluggish. Now the static background is composed ONCE
+   into a pixel buffer and uploaded as a texture; the ambient cover is composed
+   into a second cached texture only when the selected game's cover changes. */
+
+#define SCR_W 1920
+#define SCR_H 1080
+
+static SDL_Surface* g_bg_base;     /* base background pixels (ABGR8888) */
+static SDL_Texture* g_bg_base_tex; /* base background texture */
+static SDL_Texture* g_bg_amb_tex;  /* base + ambient cover + veil */
+static int g_bg_amb_key = -1;
+static int g_bg_amb_alpha = -1;
+static uint32_t g_bg_amb_vt = 0, g_bg_amb_vb = 0;
+static const void* g_bg_amb_thumb = NULL;
+
+static inline void px_blend(uint32_t* p, int r, int g, int b, int a) {
+    if (a <= 0) return;
+    if (a > 255) a = 255;
+    uint32_t d = *p;
+    int dr = (int)(d & 0xFF), dg = (int)((d >> 8) & 0xFF), db = (int)((d >> 16) & 0xFF);
+    int ia = 255 - a;
+    int nr = (r * a + dr * ia + 127) / 255;
+    int ng = (g * a + dg * ia + 127) / 255;
+    int nb = (b * a + db * ia + 127) / 255;
+    *p = (uint32_t)nr | ((uint32_t)ng << 8) | ((uint32_t)nb << 16) | 0xFF000000u;
+}
+
+static void bg_build_base(SDL_Surface* s) {
+    uint32_t* px = (uint32_t*)s->pixels;
+    const int pitch = s->pitch / 4;
+    for (int y = 0; y < SCR_H; y++) {
+        double t = (double)y / (double)(SCR_H - 1);
+        int r = (int)(0x0C + (0x05 - 0x0C) * t + 0.5);
+        int g = (int)(0x0C + (0x05 - 0x0C) * t + 0.5);
+        int b = (int)(0x10 + (0x06 - 0x10) * t + 0.5);
+        for (int x = 0; x < SCR_W; x++) px[y * pitch + x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
+    }
+    /* top sheen: white fading from y=0 (alpha 0x0D) to y=240 */
+    for (int y = 0; y < 240; y++) {
+        int a = (int)(0x0D * (1.0 - (double)y / 240.0) + 0.5);
+        if (a <= 0) continue;
+        for (int x = 0; x < SCR_W; x++) px_blend(&px[y * pitch + x], 255, 255, 255, a);
+    }
+    /* corner fire-orange: x 1360..1920, y 0..260, alpha 0 -> 0x0F */
+    for (int y = 0; y < 260; y++) {
+        for (int x = 1360; x < SCR_W; x++) {
+            int a = (int)(0x0F * (double)(x - 1360) / 560.0 + 0.5);
+            px_blend(&px[y * pitch + x], 0xFF, 0x7A, 0x1A, a);
+        }
+    }
+    /* two soft orbs (static; the old ones moved a couple of pixels a second
+       and cost a full-screen re-blend every frame) */
+    struct { float cx, cy, rad; int r, g, b, a; } orbs[2] = {
+        {1580.0f, 220.0f, 320.0f, 0xFF, 0x7A, 0x1A, 0x12},
+        {230.0f, 860.0f, 280.0f, 0xC7, 0xCE, 0xDB, 0x08},
+    };
+    for (int o = 0; o < 2; o++) {
+        int x0 = (int)(orbs[o].cx - orbs[o].rad), x1 = (int)(orbs[o].cx + orbs[o].rad);
+        int y0 = (int)(orbs[o].cy - orbs[o].rad), y1 = (int)(orbs[o].cy + orbs[o].rad);
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > SCR_W) x1 = SCR_W;
+        if (y1 > SCR_H) y1 = SCR_H;
+        for (int y = y0; y < y1; y++) {
+            float dy = (float)y - orbs[o].cy;
+            for (int x = x0; x < x1; x++) {
+                float dx = (float)x - orbs[o].cx;
+                float d = sqrtf(dx * dx + dy * dy);
+                if (d >= orbs[o].rad) continue;
+                int a = (int)(orbs[o].a * (1.0f - d / orbs[o].rad) + 0.5f);
+                px_blend(&px[y * pitch + x], orbs[o].r, orbs[o].g, orbs[o].b, a);
+            }
+        }
+    }
+    /* thin fire-orange line along the top, fading out to the right */
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 560; x++) {
+            int a = (int)(0xD9 * (1.0 - (double)x / 560.0) + 0.5);
+            px_blend(&px[y * pitch + x], 0xFF, 0x7A, 0x1A, a);
+        }
+}
+
+static void ui_bg_init(void) {
+    if (g_bg_base) return;
+    g_bg_base = SDL_CreateRGBSurfaceWithFormat(0, SCR_W, SCR_H, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!g_bg_base) { logmsg("ui: background surface failed: %s", SDL_GetError()); return; }
+    SDL_LockSurface(g_bg_base);
+    bg_build_base(g_bg_base);
+    SDL_UnlockSurface(g_bg_base);
+    g_bg_base_tex = SDL_CreateTextureFromSurface(g_ren, g_bg_base);
+    if (g_bg_base_tex) SDL_SetTextureBlendMode(g_bg_base_tex, SDL_BLENDMODE_NONE);
+}
+
+static void ui_bg_shutdown(void) {
+    if (g_bg_amb_tex) { SDL_DestroyTexture(g_bg_amb_tex); g_bg_amb_tex = NULL; }
+    if (g_bg_base_tex) { SDL_DestroyTexture(g_bg_base_tex); g_bg_base_tex = NULL; }
+    if (g_bg_base) { SDL_FreeSurface(g_bg_base); g_bg_base = NULL; }
+    g_bg_amb_key = -1;
+}
+
+void ui_bg_clear_ambient(void) {
+    if (g_bg_amb_tex) { SDL_DestroyTexture(g_bg_amb_tex); g_bg_amb_tex = NULL; }
+    g_bg_amb_key = -1;
+    g_bg_amb_thumb = NULL;
+}
+
+void ui_bg_draw(void) {
+    if (!g_ready) return;
+    SDL_Texture* t = g_bg_amb_tex ? g_bg_amb_tex : g_bg_base_tex;
+    if (t) {
+        SDL_RenderCopy(g_ren, t, NULL, NULL);
+        return;
+    }
+    /* fallback: flat dark fill */
+    set_color(0xFF050506u);
+    SDL_RenderFillRect(g_ren, &(SDL_Rect){0, 0, SCR_W, SCR_H});
+}
+
+void ui_bg_set_ambient(int key, void* thumb_surf, int alpha, uint32_t veil_top, uint32_t veil_bottom) {
+    if (!g_ready || !g_bg_base || !thumb_surf) { ui_bg_clear_ambient(); return; }
+    if (g_bg_amb_tex && g_bg_amb_key == key && g_bg_amb_alpha == alpha && g_bg_amb_vt == veil_top &&
+        g_bg_amb_vb == veil_bottom && g_bg_amb_thumb == thumb_surf)
+        return;
+    SDL_Surface* comp = SDL_CreateRGBSurfaceWithFormat(0, SCR_W, SCR_H, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!comp) return;
+    SDL_LockSurface(comp);
+    uint32_t* dst = (uint32_t*)comp->pixels;
+    const uint32_t* src = (const uint32_t*)g_bg_base->pixels;
+    const int dpitch = comp->pitch / 4, spitch = g_bg_base->pitch / 4;
+    for (int y = 0; y < SCR_H; y++) memcpy(dst + y * dpitch, src + (size_t)y * spitch, (size_t)SCR_W * 4);
+    /* ambient cover: x 700..1920, y -120..1200, scaled + alpha blended (bilinear) */
+    {
+        SDL_Surface* ts = (SDL_Surface*)thumb_surf;
+        if (ts->format->format == SDL_PIXELFORMAT_ABGR8888 && ts->w > 1 && ts->h > 1) {
+            SDL_LockSurface(ts);
+            const uint32_t* tp = (const uint32_t*)ts->pixels;
+            const int tpitch = ts->pitch / 4;
+            const int tw = ts->w, th = ts->h;
+            const int rx = 700, ry = -120, rw = 1220, rh = 1320;
+            const int dy0 = ry < 0 ? 0 : ry, dy1 = (ry + rh) > SCR_H ? SCR_H : (ry + rh);
+            const int dx0 = rx, dx1 = (rx + rw) > SCR_W ? SCR_W : (rx + rw);
+            if (alpha < 0) alpha = 0;
+            if (alpha > 255) alpha = 255;
+            for (int y = dy0; y < dy1; y++) {
+                float fy = ((float)(y - ry) + 0.5f) * (float)th / (float)rh - 0.5f;
+                int iy = (int)floorf(fy);
+                float wy = fy - (float)iy;
+                int iy0 = iy < 0 ? 0 : (iy >= th ? th - 1 : iy);
+                int iy1 = iy + 1 < 0 ? 0 : (iy + 1 >= th ? th - 1 : iy + 1);
+                for (int x = dx0; x < dx1; x++) {
+                    float fx = ((float)(x - rx) + 0.5f) * (float)tw / (float)rw - 0.5f;
+                    int ix = (int)floorf(fx);
+                    float wx = fx - (float)ix;
+                    int ix0 = ix < 0 ? 0 : (ix >= tw ? tw - 1 : ix);
+                    int ix1 = ix + 1 < 0 ? 0 : (ix + 1 >= tw ? tw - 1 : ix + 1);
+                    uint32_t p00 = tp[iy0 * tpitch + ix0], p10 = tp[iy0 * tpitch + ix1];
+                    uint32_t p01 = tp[iy1 * tpitch + ix0], p11 = tp[iy1 * tpitch + ix1];
+                    float w00 = (1.0f - wx) * (1.0f - wy), w10 = wx * (1.0f - wy);
+                    float w01 = (1.0f - wx) * wy, w11 = wx * wy;
+                    int r = (int)(((p00 & 0xFF) * w00 + (p10 & 0xFF) * w10 + (p01 & 0xFF) * w01 + (p11 & 0xFF) * w11));
+                    int g = (int)((((p00 >> 8) & 0xFF) * w00 + ((p10 >> 8) & 0xFF) * w10 + ((p01 >> 8) & 0xFF) * w01 +
+                                   ((p11 >> 8) & 0xFF) * w11));
+                    int b = (int)((((p00 >> 16) & 0xFF) * w00 + ((p10 >> 16) & 0xFF) * w10 + ((p01 >> 16) & 0xFF) * w01 +
+                                   ((p11 >> 16) & 0xFF) * w11));
+                    px_blend(&dst[y * dpitch + x], r, g, b, alpha);
+                }
+            }
+            SDL_UnlockSurface(ts);
+        }
+    }
+    /* veil gradient over the whole screen (top -> bottom, 0xAARRGGBB) */
+    {
+        int ta = (int)((veil_top >> 24) & 255), tr = (int)((veil_top >> 16) & 255), tg = (int)((veil_top >> 8) & 255),
+            tb = (int)(veil_top & 255);
+        int ba = (int)((veil_bottom >> 24) & 255), br = (int)((veil_bottom >> 16) & 255),
+            bg = (int)((veil_bottom >> 8) & 255), bb = (int)(veil_bottom & 255);
+        for (int y = 0; y < SCR_H; y++) {
+            double t = (double)y / (double)(SCR_H - 1);
+            int a = (int)(ta + (ba - ta) * t + 0.5);
+            int r = (int)(tr + (br - tr) * t + 0.5);
+            int g = (int)(tg + (bg - tg) * t + 0.5);
+            int b = (int)(tb + (bb - tb) * t + 0.5);
+            if (a <= 0) continue;
+            for (int x = 0; x < SCR_W; x++) px_blend(&dst[y * dpitch + x], r, g, b, a);
+        }
+    }
+    SDL_UnlockSurface(comp);
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(g_ren, comp);
+    SDL_FreeSurface(comp);
+    if (!tex) return;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+    if (g_bg_amb_tex) SDL_DestroyTexture(g_bg_amb_tex);
+    g_bg_amb_tex = tex;
+    g_bg_amb_key = key;
+    g_bg_amb_alpha = alpha;
+    g_bg_amb_vt = veil_top;
+    g_bg_amb_vb = veil_bottom;
+    g_bg_amb_thumb = thumb_surf;
+}
+
+/* small ABGR8888 thumbnail (maxw wide) for the ambient backdrop */
+void* ui_img_thumb(const void* data, size_t len, int maxw) {
+    if (!data || !len || maxw < 8) return NULL;
+    SDL_RWops* rw = SDL_RWFromConstMem(data, (int)len);
+    if (!rw) return NULL;
+    SDL_Surface* s = IMG_Load_RW(rw, 1);
+    if (!s) return NULL;
+    if (s->format->format != SDL_PIXELFORMAT_ABGR8888) {
+        SDL_Surface* c = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0);
+        if (c) { SDL_FreeSurface(s); s = c; }
+    }
+    int th = (int)((long long)s->h * maxw / s->w);
+    if (th < 1) th = 1;
+    SDL_Surface* t = SDL_CreateRGBSurfaceWithFormat(0, maxw, th, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!t) { SDL_FreeSurface(s); return NULL; }
+    SDL_BlendMode none = SDL_BLENDMODE_NONE;
+    SDL_SetSurfaceBlendMode(s, none);
+    SDL_BlitScaled(s, NULL, t, NULL);
+    SDL_FreeSurface(s);
+    return t;
 }
 
 /* ------------------------------------------------------------------ images */

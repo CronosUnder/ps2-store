@@ -1,4 +1,4 @@
-#!/bin/bash
+﻿#!/bin/bash
 # Host (PC) test for ps2d's disc/archive jobs ("k":"disc"): download a zip/7z from a
 # local HTTP server, extract the disc image safely into the PS5SX2 games folder,
 # delete the archive, report state, and remove it again.
@@ -31,6 +31,8 @@ mkdir -p "$T/src/7z/My 7z Game"
 printf 'SEVENZIPISO' > "$T/src/7z/My 7z Game/My 7z Game (Europe).iso"
 ( cd "$T/src/7z" && 7z a -t7z -bso0 -bsp0 "$T/www/sevenz.7z" "My 7z Game" >/dev/null )
 
+printf 'CHDFAKEIMAGE' > "$T/www/Test Chd Game (USA).chd"
+
 cat >"$T/data/catalog.jsonl" <<EOF
 {"id":100001,"t":"Test Iso Game","v":[{"id":100001,"tid":"SLUS-20001","r":"US","sz":1000,"d":"","ts":0,"u":"http://127.0.0.1:$WWW_PORT/iso.zip","rk":"none","cv":0,"k":"disc","rx":"direct","fn":"Test Iso Game"}]}
 {"id":100002,"t":"Test Bin Game","v":[{"id":100002,"tid":"SLUS-20002","r":"US","sz":1000,"d":"","ts":0,"u":"http://127.0.0.1:$WWW_PORT/bin.zip","rk":"none","cv":0,"k":"disc","rx":"direct","fn":"Test Bin Game (USA)"}]}
@@ -38,6 +40,7 @@ cat >"$T/data/catalog.jsonl" <<EOF
 {"id":100004,"t":"Evil Game","v":[{"id":100004,"tid":"SLUS-20004","r":"US","sz":1000,"d":"","ts":0,"u":"http://127.0.0.1:$WWW_PORT/evil.zip","rk":"none","cv":0,"k":"disc","rx":"direct","fn":"Evil Game"}]}
 {"id":100005,"t":"My 7z Game","v":[{"id":100005,"tid":"SLES-20005","r":"EU","sz":1000,"d":"","ts":0,"u":"http://127.0.0.1:$WWW_PORT/sevenz.7z","rk":"none","cv":0,"k":"disc","rx":"direct","fn":"My 7z Game (Europe)"}]}
 {"id":100006,"t":"No Image Game","v":[{"id":100006,"tid":"SLUS-20006","r":"US","sz":1000,"d":"","ts":0,"u":"http://127.0.0.1:$WWW_PORT/noimg.zip","rk":"none","cv":0,"k":"disc","rx":"direct","fn":"No Image Game"}]}
+{"id":100007,"t":"Chd Mirror Game","v":[{"id":100007,"tid":"SLUS-20007","r":"US","sz":1000,"d":"","ts":0,"u":"http://127.0.0.1:$WWW_PORT/not-a-vault-page","rk":"none","cv":0,"k":"disc","rx":"vimm","fn":"Chd Mirror Game (USA)","mu":"http://127.0.0.1:$WWW_PORT/Test%20Chd%20Game%20(USA).chd","mn":"chd"}]}
 EOF
 
 gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-format-truncation \
@@ -119,6 +122,14 @@ echo "== 6) archive without a disc image fails cleanly"
 R=$(wait_job 100006); echo "   job: $R"
 [[ "$R" == failed* ]] || fail "no-image archive should fail: $R"
 echo "$R" | grep -q 'no PS2 disc image' || fail "wrong failure: $R"
+
+echo "== 6b) mirror .chd (variant mu, rx vimm): the image lands without unpacking"
+R=$(wait_job 100007); echo "   job: $R"
+[[ "$R" == done* ]] || fail "chd mirror job: $R"
+[ -f "$G/Chd Mirror Game (USA).chd" ] || fail "chd not moved into games folder"
+[ "$(stat -c %s "$G/Chd Mirror Game (USA).chd")" = "12" ] || fail "wrong chd size"
+[ -z "$(ls "$T/data/tmp" 2>/dev/null)" ] || fail "chd part left in tmp"
+curl -s -X POST "$B/api/remove/100007" >/dev/null
 
 echo "== 7) second download of a game already in the games folder -> 409"
 curl -s -X POST -H 'Content-Type: application/json' -d '{"id":100001}' "$B/api/download" -w "  http=%{http_code}\n"
